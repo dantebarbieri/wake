@@ -54,7 +54,7 @@ struct Cli {
     command: Option<Cmd>,
 
     /// Machines to wake: preset names, `all`, or MAC addresses.
-    /// The machine running `wake` is always skipped.
+    /// Waking always skips the machine running `wake`.
     #[arg(value_name = "TARGET")]
     targets: Vec<String>,
 
@@ -492,55 +492,27 @@ fn sleep_one(ui: &Ui, ssh: &str, name: &str, sleep: &Sleep, port: u16) -> bool {
             .dim()
         ),
     );
-    match ssh::run(ssh, name, sleep, port) {
-        Ok(s) if s.success() => {
-            ui.line(
-                style(OK).green(),
-                name,
-                format!(
-                    "sleep request accepted {}",
-                    style(format!("· `{}` succeeded", sleep.command)).dim()
-                ),
-            );
+    match request_sleep(ssh, name, sleep, port) {
+        Ok(()) => {
+            ui.line(style(OK).green(), name, "sleep request accepted");
             true
         }
-        // ssh exits 255 on its own failures, and when the connection drops.
-        Ok(s) if s.code() == Some(255) => {
-            ui.error(
-                style(FAIL).red(),
-                name,
-                style("ssh failed (exit status: 255), so the sleep request is unconfirmed").red(),
-            );
-            ui.error(
-                style(WARN).yellow(),
-                "",
-                style(format!(
-                    "See ssh's message above. Does {} resolve and answer from here (at home or \
-                     on Tailscale), and is this machine's SSH key authorized for {}? If {name} \
-                     was reinstalled, its pinned host key in wake needs updating.",
-                    sleep.host, sleep.user
-                ))
-                .yellow(),
-            );
-            false
-        }
-        Ok(s) => {
-            ui.error(
-                style(FAIL).red(),
-                name,
-                style(format!("`{}` failed ({s})", sleep.command)).red(),
-            );
-            false
-        }
-        Err(e) => {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                "ssh isn't installed (it needs an OpenSSH client)".to_string()
-            } else {
-                format!("couldn't run ssh: {e}")
-            };
+        Err(msg) => {
             ui.error(style(FAIL).red(), name, style(msg).red());
             false
         }
+    }
+}
+
+/// ssh and the remote command print their own errors, so this only names the
+/// outcome. ssh exits 255 on its own failures and when the connection drops,
+/// and a signal stops it without a status: either way the request may or may
+/// not have reached the machine.
+fn request_sleep(ssh: &str, name: &str, sleep: &Sleep, port: u16) -> Result<(), String> {
+    match ssh::run(ssh, name, sleep, port)?.code() {
+        Some(0) => Ok(()),
+        Some(255) | None => Err("sleep request unconfirmed".into()),
+        Some(_) => Err("sleep request failed".into()),
     }
 }
 
@@ -776,8 +748,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn sleep_succeeds_only_when_the_remote_command_does() {
-        let ui = Ui::new(true, 4);
+    fn sleep_names_only_the_outcome() {
         let jiji = presets::find("jiji").unwrap();
         // Nothing is resolved or probed: only ssh's result counts.
         let unreachable = Sleep {
@@ -785,15 +756,34 @@ mod tests {
             ..*jiji.sleep.as_ref().unwrap()
         };
         let lost = fake_ssh("255", "echo 'ssh: connection lost' >&2; exit 255");
+        let killed = fake_ssh("killed", "kill -TERM $$");
         for (ssh, want) in [
-            ("true", true),
-            ("false", false),
-            (lost.to_str().unwrap(), false),
-            ("/nonexistent/ssh", false),
+            ("true", Ok(())),
+            ("false", Err("sleep request failed")),
+            (lost.to_str().unwrap(), Err("sleep request unconfirmed")),
+            (killed.to_str().unwrap(), Err("sleep request unconfirmed")),
+            (
+                "/nonexistent/ssh",
+                Err("ssh isn't installed (it needs an OpenSSH client)"),
+            ),
         ] {
-            assert_eq!(sleep_one(&ui, ssh, "jiji", &unreachable, 22), want, "{ssh}");
+            assert_eq!(
+                request_sleep(ssh, "jiji", &unreachable, 22),
+                want.map_err(String::from),
+                "{ssh}"
+            );
         }
+        let ui = Ui::new(true, 4);
+        assert!(sleep_one(&ui, "true", "jiji", &unreachable, 22));
+        assert!(!sleep_one(
+            &ui,
+            lost.to_str().unwrap(),
+            "jiji",
+            &unreachable,
+            22
+        ));
         std::fs::remove_file(lost).unwrap();
+        std::fs::remove_file(killed).unwrap();
     }
 
     #[cfg(unix)]

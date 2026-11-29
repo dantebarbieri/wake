@@ -39,11 +39,17 @@ impl Drop for KnownHosts {
 }
 
 /// Runs `sleep.command` with `ssh -t`, so `sudo` can prompt for a password.
-pub fn run(program: &str, alias: &str, sleep: &Sleep, port: u16) -> io::Result<ExitStatus> {
-    let known_hosts = KnownHosts::new(alias, sleep.host_key)?;
+/// Errors are for failures before ssh could report anything itself.
+pub fn run(program: &str, alias: &str, sleep: &Sleep, port: u16) -> Result<ExitStatus, String> {
+    let known_hosts = KnownHosts::new(alias, sleep.host_key)
+        .map_err(|e| format!("couldn't write a temporary known_hosts file: {e}"))?;
     Command::new(program)
         .args(args(alias, sleep, port, &known_hosts.0))
         .status()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "ssh isn't installed (it needs an OpenSSH client)".into(),
+            _ => format!("couldn't run ssh: {e}"),
+        })
 }
 
 /// Command-line options override any ~/.ssh/config, so every machine connects
