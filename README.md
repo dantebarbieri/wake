@@ -32,9 +32,8 @@ already answer (`--force` sends anyway). The machine running `wake` is always
 skipped, so `wake all` works the same from every machine.
 
 Exit codes: `0` sent (or awake), `1` a machine didn't answer within the timeout
-or a send failed, `2` bad arguments, `130` interrupted. With `--sleep`: `0`
-asleep (or already not answering), `1` ssh failed or SSH still answered after
-the timeout.
+or a send failed, `2` bad arguments, `130` interrupted. With `--sleep`: `0` the
+machine accepted the sleep request, `1` ssh or the remote command failed.
 
 ## Machines
 
@@ -66,30 +65,35 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 ## Sleep
 
 `wake jiji --sleep` is shorthand for `ssh -t deck@jiji.home.arpa sudo
-systemctl suspend`:
+systemctl suspend`. ssh runs the command with a terminal, so `sudo` can ask
+for `deck`'s password; `wake` never sees or stores it.
 
-1. If SSH on `jiji.home.arpa:22` doesn't answer, Jiji is already asleep or
-   off, and nothing runs (`--force` runs ssh anyway).
-2. ssh runs the command with a terminal, so `sudo` can ask for `deck`'s
-   password. `wake` never sees or stores it.
-3. `wake` waits up to 240 s (`-w`) for SSH to stop answering. `-W` returns as
-   soon as ssh does.
+`wake` doesn't probe Jiji before or after, because a port that doesn't answer
+could just as well be a network that can't reach it. The result is ssh's:
+
+- `0` when the remote command succeeds: Jiji accepted the request.
+- `1` when the command fails (such as a wrong sudo password), or when ssh
+  itself fails with exit status 255 (Jiji unreachable, host key, login, or a
+  dropped connection). ssh's own message is shown, and the request counts as
+  unconfirmed even if Jiji did go to sleep.
 
 It works from any machine with `wake` and an OpenSSH client, including
 Windows, at home or over Tailscale: `jiji.home.arpa` resolves to
-`192.168.50.9` on the LAN and to Jiji's Tailscale address on the tailnet. It
-doesn't need a `jiji` alias in `~/.ssh/config` or a known_hosts entry. `wake`
-ships Jiji's ED25519 host key
-(`SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI`) and tells ssh to trust
-only that key, so a reinstalled Jiji fails with `Host key verification failed`
-until the key in [`src/presets.rs`](src/presets.rs) is updated. ssh still uses
+`192.168.50.9` on the LAN and to Jiji's Tailscale address on the tailnet. The
+preset's LAN IP is never used for `--sleep`, and it doesn't need a `jiji`
+alias in `~/.ssh/config` or a known_hosts entry. `wake` ships Jiji's ED25519
+host key (`SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI`) and tells ssh
+to trust only that key, so a reinstalled Jiji fails with `Host key
+verification failed` until the key in [`src/presets.rs`](src/presets.rs) is
+updated. ssh still uses
 your keys and agent, but only public-key authentication: a machine whose key
 isn't authorized on Jiji fails with `Permission denied (publickey)` instead of
 asking for a password.
 
 Only presets with a sleep command accept `--sleep` (just `jiji`); other
-presets, `all`, and bare MAC addresses are rejected. `--check`, `--broadcast`
-and `--port` don't apply.
+presets, `all`, and bare MAC addresses are rejected, as are `-w`, `-W`,
+`--force`, `--check`, `--broadcast` and `--port`. Unlike waking, the machine
+running `wake` isn't skipped.
 
 ## Install
 

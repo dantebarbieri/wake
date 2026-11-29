@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,33 +54,6 @@ pub fn wait_until_up(addr: SocketAddrV4, timeout: Duration) -> Result<Duration, 
         let pause = Duration::from_millis(500).saturating_sub(attempt.elapsed());
         thread::sleep(pause.min(timeout.saturating_sub(start.elapsed())));
     }
-}
-
-/// Polls `addr` until it stops accepting TCP connections or `timeout` elapses.
-pub fn wait_until_down(addr: SocketAddrV4, timeout: Duration) -> Option<Duration> {
-    let start = Instant::now();
-    loop {
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        let attempt = Instant::now();
-        if probe(addr, Duration::from_secs(1)).is_err() {
-            return Some(start.elapsed());
-        }
-        let pause = Duration::from_millis(500).saturating_sub(attempt.elapsed());
-        thread::sleep(pause.min(timeout.saturating_sub(start.elapsed())));
-    }
-}
-
-/// The first IPv4 address `host` resolves to.
-pub fn resolve_v4(host: &str, port: u16) -> io::Result<SocketAddrV4> {
-    (host, port)
-        .to_socket_addrs()?
-        .find_map(|a| match a {
-            SocketAddr::V4(a) => Some(a),
-            SocketAddr::V6(_) => None,
-        })
-        .ok_or_else(|| io::Error::other("no IPv4 address"))
 }
 
 /// MACs of this machine: its interfaces' MACs plus those of any preset whose
@@ -148,21 +121,5 @@ mod tests {
         let start = Instant::now();
         assert!(wait_until_up(open, Duration::from_millis(700)).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn wait_until_down_reports_when_a_port_closes() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
-        assert!(wait_until_down(addr, Duration::from_millis(700)).is_none());
-        let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            drop(listener);
-        });
-        let after = wait_until_down(addr, Duration::from_secs(5)).unwrap();
-        closer.join().unwrap();
-        assert!(after >= Duration::from_millis(300), "{after:?}");
     }
 }
