@@ -1,5 +1,5 @@
-//! The machines in the house. MACs are each wired NIC's permanent address;
-//! a magic packet only reaches a sleeping machine through its wired port.
+//! The machines in the house. MACs identify each wake-capable interface;
+//! Jiji wakes from sleep over Wi-Fi, while the other presets use wired NICs.
 
 use std::net::Ipv4Addr;
 
@@ -54,6 +54,16 @@ pub const PRESETS: &[Preset] = &[
         check: (28, "SSH"),
         bmc: Some(Ipv4Addr::new(192, 168, 50, 50)),
         hint: "Power it on from the BMC: set WAKE_IPMI_USER and IPMI_PASSWORD, or use https://192.168.50.50.",
+    },
+    Preset {
+        name: "jiji",
+        aliases: &["steam", "steam-machine", "steamos"],
+        description: "SteamOS Steam Machine (wakes from sleep over Wi-Fi)",
+        macs: &[[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]],
+        ip: Ipv4Addr::new(192, 168, 50, 9),
+        check: (22, "SSH"),
+        bmc: None,
+        hint: "Is Jiji asleep and connected to Wi-Fi? Wake from shutdown hasn't been verified.",
     },
 ];
 

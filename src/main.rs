@@ -563,8 +563,18 @@ mod tests {
         assert_eq!(
             names(&["all", "pc", "totoro", "studio"], &[totoro]),
             (
-                vec!["no-face".into(), "calcifer".into()],
+                vec!["no-face".into(), "calcifer".into(), "jiji".into()],
                 vec!["totoro".into()]
+            )
+        );
+        assert_eq!(
+            names(
+                &["all", "jiji", "steam"],
+                &[[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]]
+            ),
+            (
+                vec!["totoro".into(), "no-face".into(), "calcifer".into()],
+                vec!["jiji".into()]
             )
         );
     }
@@ -575,6 +585,29 @@ mod tests {
             names(&["pc", "Totoro", "windows", "74:56:3C:B4:F5:4E"], &[]),
             (vec!["totoro".into()], vec![])
         );
+    }
+
+    #[test]
+    fn jiji_aliases_and_wifi_mac_resolve_to_one_ssh_target() {
+        let args = [
+            "JiJi",
+            "STEAM",
+            "steam-machine",
+            "steamos",
+            "5C:BA:75:EA:85:9B",
+        ]
+        .map(String::from);
+        let (targets, skipped) = resolve(&args, &HashSet::new()).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(targets.len(), 1);
+        let target = &targets[0];
+        assert_eq!(target.name, "jiji");
+        assert_eq!(target.macs, vec![[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]]);
+        assert_eq!(
+            target.check,
+            Some((SocketAddrV4::new(Ipv4Addr::new(192, 168, 50, 9), 22), "SSH"))
+        );
+        assert!(target.bmc.is_none());
     }
 
     #[test]
@@ -593,7 +626,7 @@ mod tests {
     fn unknown_target_lists_presets() {
         let err = resolve(&["toaster".into()], &HashSet::new()).err().unwrap();
         assert!(
-            err.contains("presets: totoro, no-face, calcifer, all"),
+            err.contains("presets: totoro, no-face, calcifer, jiji, all"),
             "{err}"
         );
     }

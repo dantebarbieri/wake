@@ -16,6 +16,7 @@ wake <TARGET>...         wake presets, `all`, or MAC addresses
 wake totoro              wake Totoro and wait up to 240 s for RDP
 wake totoro -w 60        wait up to 60 s instead
 wake totoro -W           send without waiting for a reply (--no-wait)
+wake jiji                wake Jiji over Wi-Fi and wait up to 240 s for SSH
 wake all                 wake every machine except this one
 wake status              show which machines are up
 wake list                show the presets
@@ -39,9 +40,11 @@ or a send failed, `2` bad arguments, `130` interrupted.
 | `totoro` | Windows desktop | `74:56:3C:B4:F5:4E` | RDP answers on `192.168.50.180:3389` |
 | `no-face` | Mac Studio | `BC:89:C1:E2:01:2B` | SSH answers on `192.168.50.80:22` |
 | `calcifer` | Homeserver | `9C:6B:00:45:2B:C2`, `…:C1` | SSH answers on `192.168.50.100:28` |
+| `jiji` | SteamOS Steam Machine (Wi-Fi) | `5C:BA:75:EA:85:9B` | SSH answers on `192.168.50.9:22` |
 
 The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 `windows` remain aliases for `totoro`; output always uses the canonical name.
+`steam`, `steam-machine`, and `steamos` are aliases for `jiji`.
 
 - **totoro** wakes from sleep, hibernate, or shutdown over its wired Ethernet
   adapter (Wi-Fi can't receive the packet when it's off).
@@ -52,6 +55,9 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
   `IPMI_PASSWORD` are set and `ipmitool` is installed, `wake calcifer` also
   asks its BMC (`192.168.50.50`) for `chassis power on`, which works even when
   Wake-on-LAN doesn't.
+- **jiji** wakes from sleep over Wi-Fi; wake from shutdown hasn't been
+  verified. Waking it can also turn on the TV through HDMI-CEC, including
+  when using `wake all`.
 
 ## Install
 
