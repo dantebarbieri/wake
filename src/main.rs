@@ -1,5 +1,6 @@
 mod net;
 mod presets;
+mod ssh;
 mod update;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -12,10 +13,11 @@ use clap::{Parser, Subcommand};
 use console::{style, Emoji, StyledObject};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use presets::{format_mac, Preset, PRESETS};
+use presets::{format_mac, Preset, Sleep, PRESETS};
 
 const DEFAULT_WAIT_SECS: &str = "240";
 const PRECHECK_TIMEOUT: Duration = Duration::from_millis(800);
+const SLEEP_PRECHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 static OK: Emoji = Emoji("✔", "+");
 static FAIL: Emoji = Emoji("✖", "x");
@@ -35,6 +37,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake totoro           Wake Totoro and wait until it answers
   wake totoro -W        Send without waiting for a reply
   wake all -w 60        Wake every other machine, wait up to 60 s
+  wake jiji --sleep     Put Jiji to sleep over SSH (asks for its sudo password)
   wake status           Show which machines are up
   wake list             Show the presets";
 
@@ -56,12 +59,12 @@ struct Cli {
     #[arg(value_name = "TARGET")]
     targets: Vec<String>,
 
-    /// Seconds to wait for each machine to answer
+    /// Seconds to wait for each machine to answer (with --sleep: to stop)
     #[arg(short, long, value_name = "SECS", default_value = DEFAULT_WAIT_SECS,
           value_parser = parse_secs)]
     wait: Duration,
 
-    /// Skip waiting for a reply after sending
+    /// Don't wait for the machine to answer (with --sleep: to stop)
     #[arg(short = 'W', long, conflicts_with = "wait")]
     no_wait: bool,
 
@@ -69,9 +72,13 @@ struct Cli {
     #[arg(long, value_name = "IP:PORT")]
     check: Option<SocketAddrV4>,
 
-    /// Send even if the machine already answers
+    /// Send even if the machine already answers (with --sleep: even if it doesn't)
     #[arg(short, long)]
     force: bool,
+
+    /// Put the machines to sleep over SSH instead of waking them
+    #[arg(long, requires = "targets", conflicts_with_all = ["check", "broadcast", "port"])]
+    sleep: bool,
 
     /// Broadcast address for the magic packet
     #[arg(long, value_name = "IPV4", default_value_t = presets::LAN_BROADCAST)]
@@ -170,6 +177,42 @@ fn resolve(
                     &mut skipped,
                 ),
             }
+        }
+    }
+    Ok((targets, skipped))
+}
+
+/// Like `resolve`, for `--sleep`: every target must be a preset that supports it.
+#[allow(clippy::type_complexity)]
+fn resolve_sleep(
+    args: &[String],
+    local: &std::collections::HashSet<[u8; 6]>,
+) -> Result<(Vec<(&'static Preset, &'static Sleep)>, Vec<String>), String> {
+    let supported: Vec<_> = PRESETS
+        .iter()
+        .filter(|p| p.sleep.is_some())
+        .map(|p| p.name)
+        .collect();
+    let supported = supported.join(", ");
+    if args.iter().any(|a| a.eq_ignore_ascii_case("all")) {
+        return Err(format!(
+            "--sleep needs machine names, not `all` (it works with: {supported})"
+        ));
+    }
+    let (resolved, _) = resolve(args, &std::collections::HashSet::new())?;
+    let mut targets = Vec::new();
+    let mut skipped = Vec::new();
+    for t in resolved {
+        let Some((p, s)) = presets::find(&t.name).and_then(|p| Some((p, p.sleep.as_ref()?))) else {
+            return Err(format!(
+                "`{}` can't be put to sleep by wake (--sleep works with: {supported})",
+                t.name
+            ));
+        };
+        if p.macs.iter().any(|m| local.contains(m)) {
+            skipped.push(t.name);
+        } else {
+            targets.push((p, s));
         }
     }
     Ok((targets, skipped))
@@ -427,6 +470,149 @@ fn ipmi_power_on(ui: &Ui, name: &str, bmc: Ipv4Addr) {
     }
 }
 
+fn sleep(cli: &Cli) -> Result<bool, String> {
+    let (targets, skipped) = resolve_sleep(&cli.targets, &net::local_macs())?;
+    let width = targets
+        .iter()
+        .map(|(p, _)| p.name.len())
+        .chain(skipped.iter().map(String::len))
+        .max()
+        .unwrap_or(0);
+    let ui = Ui::new(cli.quiet, width);
+    for name in &skipped {
+        ui.line(
+            style(SKIP).dim(),
+            name,
+            style("is this machine, skipping").dim(),
+        );
+    }
+    // One at a time: ssh needs the terminal for sudo's password prompt.
+    let mut ok = true;
+    for (p, s) in targets {
+        ok &= sleep_one(cli, &ui, "ssh", p.name, s, p.check.0);
+    }
+    Ok(ok)
+}
+
+fn sleep_one(cli: &Cli, ui: &Ui, ssh: &str, name: &str, sleep: &Sleep, port: u16) -> bool {
+    let addr = match net::resolve_v4(sleep.host, port) {
+        Ok(addr) => addr,
+        Err(e) => {
+            ui.error(
+                style(FAIL).red(),
+                name,
+                style(format!("couldn't resolve {}: {e}", sleep.host)).red(),
+            );
+            return false;
+        }
+    };
+    let at = format!("{}:{port} ({})", sleep.host, addr.ip());
+    if !cli.force {
+        let pb = ui.spinner(name, format!("checking SSH on {at}"));
+        let up = net::probe(addr, SLEEP_PRECHECK_TIMEOUT).is_ok();
+        pb.finish_and_clear();
+        if !up {
+            ui.line(
+                style(DOWN).dim(),
+                name,
+                format!(
+                    "already asleep or off {}",
+                    style(format!("· no SSH on {at}")).dim()
+                ),
+            );
+            return true;
+        }
+    }
+
+    ui.line(
+        style(SENT).cyan(),
+        name,
+        format!(
+            "asking it to sleep {}",
+            style(format!(
+                "· ssh {}@{} {}",
+                sleep.user, sleep.host, sleep.command
+            ))
+            .dim()
+        ),
+    );
+    match ssh::run(ssh, name, sleep, port) {
+        Ok(s) if s.success() => {}
+        // 255 is ssh's own failure. If SSH no longer answers, the machine most
+        // likely fell asleep before ssh heard the command finish.
+        Ok(s) if s.code() == Some(255) && net::probe(addr, SLEEP_PRECHECK_TIMEOUT).is_err() => {
+            ui.line(
+                style(WARN).yellow(),
+                name,
+                style("ssh lost the connection, and SSH no longer answers").dim(),
+            );
+        }
+        Ok(s) => {
+            ui.error(
+                style(FAIL).red(),
+                name,
+                style(format!("ssh failed ({s})")).red(),
+            );
+            if s.code() == Some(255) {
+                ui.error(
+                    style(WARN).yellow(),
+                    "",
+                    style(format!(
+                        "Is this machine's SSH key authorized for {}@{}? \
+                         If {name} was reinstalled, its pinned host key in wake needs updating.",
+                        sleep.user, sleep.host
+                    ))
+                    .yellow(),
+                );
+            }
+            return false;
+        }
+        Err(e) => {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                "ssh isn't installed (it needs an OpenSSH client)".to_string()
+            } else {
+                format!("couldn't run ssh: {e}")
+            };
+            ui.error(style(FAIL).red(), name, style(msg).red());
+            return false;
+        }
+    }
+
+    if cli.no_wait {
+        ui.line(style(OK).green(), name, "sleep requested");
+        return true;
+    }
+    let pb = ui.spinner(name, format!("waiting for SSH on {at} to stop"));
+    let result = net::wait_until_down(addr, cli.wait);
+    pb.finish_and_clear();
+    match result {
+        Some(after) => {
+            ui.line(
+                style(OK).green(),
+                name,
+                format!(
+                    "asleep after {} {}",
+                    secs(after),
+                    style("· SSH stopped answering").dim()
+                ),
+            );
+            true
+        }
+        None => {
+            ui.error(
+                style(FAIL).red(),
+                name,
+                style(format!(
+                    "SSH on {at} still answers after {}",
+                    secs(cli.wait)
+                ))
+                .red(),
+            );
+            false
+        }
+    }
+}
+
 fn list() {
     let local = net::local_macs();
     println!("{}", style("Machines").green().bold());
@@ -447,11 +633,12 @@ fn list() {
             "  {:9} {}",
             "",
             style(format!(
-                "{macs} · {} {}:{} · also {}",
+                "{macs} · {} {}:{} · also {}{}",
                 p.check.1,
                 p.ip,
                 p.check.0,
-                p.aliases.join(", ")
+                p.aliases.join(", "),
+                if p.sleep.is_some() { " · --sleep" } else { "" }
             ))
             .dim()
         );
@@ -533,6 +720,7 @@ fn main() -> ExitCode {
             list();
             Ok(true)
         }
+        None if cli.sleep => sleep(&cli),
         None => wake(&cli),
     };
     match result {
@@ -549,6 +737,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::net::{SocketAddr, TcpListener};
 
     fn names(args: &[&str], local: &[[u8; 6]]) -> (Vec<String>, Vec<String>) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -623,6 +812,86 @@ mod tests {
     }
 
     #[test]
+    fn sleep_accepts_only_presets_that_support_it() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let jiji_mac = [0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b];
+        let (targets, skipped) = resolve_sleep(
+            &args(&["jiji", "Steam", "5C:BA:75:EA:85:9B"]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(
+            targets.iter().map(|(p, _)| p.name).collect::<Vec<_>>(),
+            ["jiji"]
+        );
+
+        let (targets, skipped) =
+            resolve_sleep(&args(&["jiji"]), &[jiji_mac].into_iter().collect()).unwrap();
+        assert!(targets.is_empty());
+        assert_eq!(skipped, ["jiji"]);
+
+        for (target, want) in [
+            ("totoro", "`totoro` can't be put to sleep"),
+            (
+                "02:11:22:33:44:55",
+                "`02:11:22:33:44:55` can't be put to sleep",
+            ),
+            ("all", "not `all`"),
+        ] {
+            let err = resolve_sleep(&args(&["jiji", target]), &HashSet::new())
+                .err()
+                .unwrap();
+            assert!(err.contains(want), "{err}");
+            assert!(err.contains("works with: jiji"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sleep_waits_for_ssh_to_stop_and_skips_machines_already_down() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let cli = Cli::try_parse_from(["wake", "jiji", "--sleep", "-w", "5"]).unwrap();
+        let ui = Ui::new(true, 4);
+        let sleep = Sleep {
+            host: "127.0.0.1",
+            ..*presets::find("jiji").unwrap().sleep.as_ref().unwrap()
+        };
+        let port = addr.port();
+        // Stands in for an ssh that fails on its own (exit 255).
+        let ssh_255 =
+            std::env::temp_dir().join(format!("wake-test-ssh-255-{}", std::process::id()));
+        std::fs::write(&ssh_255, "#!/bin/sh\nexit 255\n").unwrap();
+        std::fs::set_permissions(
+            &ssh_255,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let ssh_255 = ssh_255.to_str().unwrap();
+
+        // `false` stands in for an ssh that fails; `true` for one that works.
+        assert!(!sleep_one(&cli, &ui, "false", "jiji", &sleep, port));
+        // SSH still answers, so a lost connection is a failure.
+        assert!(!sleep_one(&cli, &ui, ssh_255, "jiji", &sleep, port));
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            drop(listener);
+        });
+        assert!(sleep_one(&cli, &ui, "true", "jiji", &sleep, port));
+        closer.join().unwrap();
+        // Already down, so ssh isn't run.
+        assert!(sleep_one(&cli, &ui, "false", "jiji", &sleep, port));
+        let forced = Cli::try_parse_from(["wake", "jiji", "--sleep", "--force", "-W"]).unwrap();
+        assert!(!sleep_one(&forced, &ui, "false", "jiji", &sleep, port));
+        // Lost connection and SSH no longer answers: it fell asleep.
+        assert!(sleep_one(&forced, &ui, ssh_255, "jiji", &sleep, port));
+        std::fs::remove_file(ssh_255).unwrap();
+    }
+
+    #[test]
     fn unknown_target_lists_presets() {
         let err = resolve(&["toaster".into()], &HashSet::new()).err().unwrap();
         assert!(
@@ -648,6 +917,38 @@ mod tests {
             .unwrap()
             .command
             .is_some());
+    }
+
+    #[test]
+    fn cli_sleep_needs_a_target_and_rejects_wake_only_options() {
+        assert!(!Cli::try_parse_from(["wake"]).unwrap().sleep);
+        for args in [
+            &["wake", "jiji", "--sleep"][..],
+            &["wake", "--sleep", "steam", "-W"],
+            &["wake", "jiji", "--sleep", "-w", "30", "--force"],
+        ] {
+            assert!(Cli::try_parse_from(args).unwrap().sleep, "{args:?}");
+        }
+        assert_eq!(
+            Cli::try_parse_from(["wake", "--sleep"])
+                .err()
+                .unwrap()
+                .kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        for flag in [
+            ["--check", "127.0.0.1:22"],
+            ["--broadcast", "127.0.0.1"],
+            ["--port", "7"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["wake", "jiji", "--sleep", flag[0], flag[1]])
+                    .err()
+                    .unwrap()
+                    .kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
     }
 
     #[test]

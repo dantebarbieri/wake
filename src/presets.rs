@@ -6,6 +6,18 @@ use std::net::Ipv4Addr;
 pub const LAN_BROADCAST: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 255);
 pub const WOL_PORT: u16 = 9;
 
+/// How `wake <name> --sleep` suspends a machine: `ssh -t` (so `sudo` can ask
+/// for a password) to `user@host` on the preset's check port, trusting only
+/// `host_key`.
+pub struct Sleep {
+    /// A name that resolves both at home and over Tailscale, unlike `ip`.
+    pub host: &'static str,
+    pub user: &'static str,
+    /// The machine's public host key, as in known_hosts: `<type> <base64>`.
+    pub host_key: &'static str,
+    pub command: &'static str,
+}
+
 pub struct Preset {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -16,6 +28,8 @@ pub struct Preset {
     pub check: (u16, &'static str),
     /// BMC that can power the machine on over IPMI.
     pub bmc: Option<Ipv4Addr>,
+    /// Supports `--sleep`; `check` must then be the machine's SSH port.
+    pub sleep: Option<Sleep>,
     /// Shown when the machine doesn't come up.
     pub hint: &'static str,
 }
@@ -29,6 +43,7 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 180),
         check: (3389, "RDP"),
         bmc: None,
+        sleep: None,
         hint: "Is its Ethernet cable plugged in? Wi-Fi can't receive a magic packet.",
     },
     Preset {
@@ -39,6 +54,7 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 80),
         check: (22, "SSH"),
         bmc: None,
+        sleep: None,
         hint: "A Mac that was shut down (not asleep) can't be woken over the network.",
     },
     Preset {
@@ -53,6 +69,7 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 100),
         check: (28, "SSH"),
         bmc: Some(Ipv4Addr::new(192, 168, 50, 50)),
+        sleep: None,
         hint: "Power it on from the BMC: set WAKE_IPMI_USER and IPMI_PASSWORD, or use https://192.168.50.50.",
     },
     Preset {
@@ -63,6 +80,13 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 9),
         check: (22, "SSH"),
         bmc: None,
+        sleep: Some(Sleep {
+            host: "jiji.home.arpa",
+            user: "deck",
+            // SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQYWFwDjbnou8+M8SDUkyW/2yWAhqoaXZwNP2xqwX/4",
+            command: "sudo systemctl suspend",
+        }),
         hint: "Is Jiji asleep and connected to Wi-Fi? Wake from shutdown hasn't been verified.",
     },
 ];
@@ -132,6 +156,13 @@ mod tests {
             for n in std::iter::once(&p.name).chain(p.aliases) {
                 assert!(seen.insert(*n), "duplicate preset name {n}");
             }
+        }
+    }
+
+    #[test]
+    fn sleep_presets_check_ssh() {
+        for p in PRESETS.iter().filter(|p| p.sleep.is_some()) {
+            assert_eq!(p.check.1, "SSH", "{}", p.name);
         }
     }
 
