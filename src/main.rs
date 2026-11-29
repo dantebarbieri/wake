@@ -36,7 +36,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake totoro           Wake Totoro and wait until it answers
   wake totoro -W        Send without waiting for a reply
   wake all -w 60        Wake every other machine, wait up to 60 s
-  wake jiji --sleep     Put Jiji to sleep over SSH (asks for its sudo password)
+  wake jiji --sleep     Ask Jiji's running Steam client to sleep over SSH
   wake status           Show which machines are up
   wake list             Show the presets";
 
@@ -468,7 +468,6 @@ fn sleep(cli: &Cli) -> Result<bool, String> {
     let targets = resolve_sleep(&cli.targets)?;
     let width = targets.iter().map(|(p, _)| p.name.len()).max().unwrap_or(0);
     let ui = Ui::new(cli.quiet, width);
-    // One at a time: ssh needs the terminal for sudo's password prompt.
     let mut ok = true;
     for (p, s) in targets {
         ok &= sleep_one(&ui, "ssh", p.name, s, p.check.0);
@@ -805,7 +804,7 @@ mod tests {
         let args: Vec<_> = args.lines().collect();
         assert_eq!(
             args[args.len() - 2..],
-            ["jiji.home.arpa", "sudo systemctl --no-wall suspend"]
+            ["jiji.home.arpa", jiji.sleep.as_ref().unwrap().command]
         );
         assert!(args.windows(2).any(|w| w == ["-l", "deck"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-p", "22"]), "{args:?}");

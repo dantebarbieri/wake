@@ -38,8 +38,7 @@ impl Drop for KnownHosts {
     }
 }
 
-/// Runs `sleep.command` with `ssh -t`, so `sudo` can prompt for a password.
-/// Errors are for failures before ssh could report anything itself.
+/// Runs the preset command without a remote terminal, inheriting ssh's diagnostics.
 pub fn run(program: &str, alias: &str, sleep: &Sleep, port: u16) -> Result<ExitStatus, String> {
     let known_hosts = KnownHosts::new(alias, sleep.host_key)
         .map_err(|e| format!("couldn't write a temporary known_hosts file: {e}"))?;
@@ -52,12 +51,8 @@ pub fn run(program: &str, alias: &str, sleep: &Sleep, port: u16) -> Result<ExitS
         })
 }
 
-/// Command-line options override any ~/.ssh/config, so every machine connects
-/// the same way: public keys only (no ssh password prompt to confuse with
-/// sudo's), strict checking against the pinned key, and no long hangs, even
-/// if the machine falls asleep before ssh hears the command finish. ssh's
-/// errors still show, but not its informational notices such as "Connection
-/// to … closed."
+/// Pin the host key, allow only public-key authentication, and detect lost
+/// connections even if the machine sleeps before ssh receives an exit status.
 fn args(alias: &str, sleep: &Sleep, port: u16, known_hosts: &Path) -> Vec<String> {
     let mut path = known_hosts.display().to_string();
     if cfg!(windows) {
@@ -65,7 +60,7 @@ fn args(alias: &str, sleep: &Sleep, port: u16, known_hosts: &Path) -> Vec<String
     }
     // Quoted: ssh splits these options on whitespace.
     let path = format!("\"{path}\"");
-    let mut args: Vec<String> = ["-t", "-l", sleep.user, "-p", &port.to_string()]
+    let mut args: Vec<String> = ["-T", "-l", sleep.user, "-p", &port.to_string()]
         .map(String::from)
         .to_vec();
     for option in [
@@ -95,7 +90,7 @@ mod tests {
         host: "jiji.home.arpa",
         user: "deck",
         host_key: "ssh-ed25519 AAAA",
-        command: "sudo systemctl suspend",
+        command: "example-command",
     };
 
     #[test]
@@ -111,15 +106,12 @@ mod tests {
     }
 
     #[test]
-    fn connects_with_a_tty_and_only_the_pinned_key() {
+    fn connects_without_a_tty_and_with_only_the_pinned_key() {
         let file = Path::new("/tmp/my dir/known_hosts");
         let args = args("jiji", &SLEEP, 22, file);
         let quoted = "\"/tmp/my dir/known_hosts\"";
-        assert_eq!(args[..5], ["-t", "-l", "deck", "-p", "22"]);
-        assert_eq!(
-            args[args.len() - 2..],
-            ["jiji.home.arpa", "sudo systemctl suspend"]
-        );
+        assert_eq!(args[..5], ["-T", "-l", "deck", "-p", "22"]);
+        assert_eq!(args[args.len() - 2..], ["jiji.home.arpa", SLEEP.command]);
         for option in [
             "LogLevel=ERROR".to_string(),
             "ServerAliveInterval=5".into(),

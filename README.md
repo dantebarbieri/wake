@@ -17,7 +17,7 @@ wake totoro              wake Totoro and wait up to 240 s for RDP
 wake totoro -w 60        wait up to 60 s instead
 wake totoro -W           send without waiting for a reply (--no-wait)
 wake jiji                wake Jiji over Wi-Fi and wait up to 240 s for SSH
-wake jiji --sleep        put Jiji to sleep over SSH (asks for its sudo password)
+wake jiji --sleep        ask Jiji's running Steam client to sleep over SSH
 wake all                 wake every machine except this one
 wake status              show which machines are up
 wake list                show the presets
@@ -59,33 +59,32 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
   Wake-on-LAN doesn't.
 - **jiji** wakes from sleep over Wi-Fi; wake from shutdown hasn't been
   verified. Waking it can also turn on the TV through HDMI-CEC, including
-  when using `wake all`. `wake jiji --sleep` puts it back to sleep
+  when using `wake all`. `wake jiji --sleep` asks Steam to put it back to sleep
   ([Sleep](#sleep)).
 
 ## Sleep
 
-`wake jiji --sleep` is shorthand for `ssh -t deck@jiji.home.arpa sudo
-systemctl --no-wall suspend`. ssh runs the command with a terminal, so `sudo`
-can ask for `deck`'s password; `wake` never sees or stores it.
+`wake jiji --sleep` sends Steam's short power-button action over SSH. As of
+0.1.7 it asks the running Steam client to prepare for sleep rather than
+calling `sudo systemctl suspend`. It doesn't need sudo or a remote terminal,
+and won't fall back to suspending the OS directly.
 
 ```console
 $ wake jiji --sleep
 ➜ jiji asking it to sleep · ssh deck@jiji.home.arpa
-[sudo] password for deck:
 ✔ jiji sleep request accepted
 ```
 
-`--no-wall` skips systemd's "The system will suspend now!" broadcast, and ssh
-runs with `LogLevel=ERROR`, so it prints errors but not notices like
-"Connection to jiji.home.arpa closed."
+On Jiji, `wake` checks for `deck`'s Steam process and its session pipe, then
+uses `systemd-run --user` to run `/usr/lib/steam/steam -ifrunning
+steam://shortpowerpress` in a transient service. It waits for the launcher
+to exit, not for the machine to sleep. It installs no service or timer.
 
-`wake` doesn't probe Jiji before or after, because a port that doesn't answer
-could just as well be a network that can't reach it. ssh and `sudo` print
-their own errors; `wake` adds only the outcome:
-
-- `sleep request accepted` (exit `0`): the remote command succeeded.
-- `sleep request failed` (exit `1`): the remote command failed, such as after
-  a wrong sudo password.
+- `sleep request accepted` (exit `0`): the launcher exited successfully
+  after the session check. This isn't confirmation of suspend: Steam can
+  defer sleep, for example during downloads.
+- `sleep request failed` (exit `1`): Steam wasn't running or ready, or the
+  user service or launcher failed.
 - `sleep request unconfirmed` (exit `1`): ssh failed or the connection
   dropped, so Jiji may or may not have gone to sleep.
 

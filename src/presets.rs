@@ -6,9 +6,7 @@ use std::net::Ipv4Addr;
 pub const LAN_BROADCAST: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 255);
 pub const WOL_PORT: u16 = 9;
 
-/// How `wake <name> --sleep` suspends a machine: `ssh -t` (so `sudo` can ask
-/// for a password) to `user@host` on the preset's check port, trusting only
-/// `host_key`.
+/// How `wake <name> --sleep` requests sleep over SSH on the preset's check port.
 pub struct Sleep {
     /// A name that resolves both at home and over Tailscale, unlike `ip`.
     pub host: &'static str,
@@ -85,8 +83,11 @@ pub const PRESETS: &[Preset] = &[
             user: "deck",
             // SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQYWFwDjbnou8+M8SDUkyW/2yWAhqoaXZwNP2xqwX/4",
-            // --no-wall: no "The system will suspend now!" broadcast.
-            command: "sudo systemctl --no-wall suspend",
+            // -ifrunning alone can silently do nothing; a stale FIFO alone isn't a client either.
+            command: "pgrep -u deck -x steam >/dev/null && [ -p \"$HOME/.steam/steam.pipe\" ] || \
+                      { echo 'Steam is not running or ready for deck' >&2; exit 1; }; \
+                      exec systemd-run --user --collect --wait --quiet --service-type=exec \
+                      /usr/lib/steam/steam -ifrunning steam://shortpowerpress",
         }),
         hint: "Is Jiji asleep and connected to Wi-Fi? Wake from shutdown hasn't been verified.",
     },
@@ -165,6 +166,72 @@ mod tests {
         for p in PRESETS.iter().filter(|p| p.sleep.is_some()) {
             assert_eq!(p.check.1, "SSH", "{}", p.name);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jiji_dispatches_only_to_an_existing_steam_session() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let home = tempfile::tempdir().unwrap();
+        let pipe = home.path().join(".steam/steam.pipe");
+        fs::create_dir(pipe.parent().unwrap()).unwrap();
+        for (name, body) in [
+            (
+                "pgrep",
+                r#"[ "$*" = "-u deck -x steam" ] && [ "$RUNNING" = yes ]"#,
+            ),
+            (
+                "systemd-run",
+                "printf '%s\\n' \"$@\"; exit \"$SERVICE_EXIT\"",
+            ),
+        ] {
+            let path = home.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let run = |running: &str, service_exit: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", find("jiji").unwrap().sleep.as_ref().unwrap().command])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", home.path()) // Only the two stubs; no sudo, Steam or systemd.
+                .env("RUNNING", running)
+                .env("SERVICE_EXIT", service_exit)
+                .output()
+                .unwrap()
+        };
+        let missing_pipe = run("yes", "0");
+        assert!(Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+        let stale_pipe = run("no", "0");
+        for rejected in [missing_pipe, stale_pipe] {
+            assert!(!rejected.status.success());
+            assert!(rejected.stdout.is_empty(), "service must not be submitted");
+            assert_eq!(rejected.stderr, b"Steam is not running or ready for deck\n");
+        }
+        let accepted = run("yes", "0");
+        assert!(accepted.status.success());
+        assert_eq!(
+            String::from_utf8(accepted.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "--user",
+                "--collect",
+                "--wait",
+                "--quiet",
+                "--service-type=exec",
+                "/usr/lib/steam/steam",
+                "-ifrunning",
+                "steam://shortpowerpress"
+            ]
+        );
+        assert_eq!(run("yes", "42").status.code(), Some(42));
     }
 
     #[test]
