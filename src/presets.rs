@@ -85,7 +85,8 @@ pub const PRESETS: &[Preset] = &[
             user: "deck",
             // SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQYWFwDjbnou8+M8SDUkyW/2yWAhqoaXZwNP2xqwX/4",
-            command: "sudo systemctl suspend",
+            // --no-wall: no "The system will suspend now!" broadcast.
+            command: "sudo systemctl --no-wall suspend",
         }),
         hint: "Is Jiji asleep and connected to Wi-Fi? Wake from shutdown hasn't been verified.",
     },

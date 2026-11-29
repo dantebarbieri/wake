@@ -485,11 +485,7 @@ fn sleep_one(ui: &Ui, ssh: &str, name: &str, sleep: &Sleep, port: u16) -> bool {
         name,
         format!(
             "asking it to sleep {}",
-            style(format!(
-                "· ssh {}@{} {}",
-                sleep.user, sleep.host, sleep.command
-            ))
-            .dim()
+            style(format!("· ssh {}@{}", sleep.user, sleep.host)).dim()
         ),
     );
     match request_sleep(ssh, name, sleep, port) {
@@ -809,7 +805,7 @@ mod tests {
         let args: Vec<_> = args.lines().collect();
         assert_eq!(
             args[args.len() - 2..],
-            ["jiji.home.arpa", "sudo systemctl suspend"]
+            ["jiji.home.arpa", "sudo systemctl --no-wall suspend"]
         );
         assert!(args.windows(2).any(|w| w == ["-l", "deck"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-p", "22"]), "{args:?}");

@@ -55,7 +55,9 @@ pub fn run(program: &str, alias: &str, sleep: &Sleep, port: u16) -> Result<ExitS
 /// Command-line options override any ~/.ssh/config, so every machine connects
 /// the same way: public keys only (no ssh password prompt to confuse with
 /// sudo's), strict checking against the pinned key, and no long hangs, even
-/// if the machine falls asleep before ssh hears the command finish.
+/// if the machine falls asleep before ssh hears the command finish. ssh's
+/// errors still show, but not its informational notices such as "Connection
+/// to … closed."
 fn args(alias: &str, sleep: &Sleep, port: u16, known_hosts: &Path) -> Vec<String> {
     let mut path = known_hosts.display().to_string();
     if cfg!(windows) {
@@ -67,7 +69,8 @@ fn args(alias: &str, sleep: &Sleep, port: u16, known_hosts: &Path) -> Vec<String
         .map(String::from)
         .to_vec();
     for option in [
-        "ConnectTimeout=10".to_string(),
+        "LogLevel=ERROR".to_string(),
+        "ConnectTimeout=10".into(),
         "ServerAliveInterval=5".into(),
         "ServerAliveCountMax=3".into(),
         "PreferredAuthentications=publickey".into(),
@@ -118,7 +121,8 @@ mod tests {
             ["jiji.home.arpa", "sudo systemctl suspend"]
         );
         for option in [
-            "ServerAliveInterval=5".to_string(),
+            "LogLevel=ERROR".to_string(),
+            "ServerAliveInterval=5".into(),
             "PreferredAuthentications=publickey".into(),
             "StrictHostKeyChecking=yes".into(),
             "HostKeyAlias=jiji".into(),

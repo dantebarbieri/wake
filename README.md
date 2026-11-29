@@ -65,8 +65,19 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 ## Sleep
 
 `wake jiji --sleep` is shorthand for `ssh -t deck@jiji.home.arpa sudo
-systemctl suspend`. ssh runs the command with a terminal, so `sudo` can ask
-for `deck`'s password; `wake` never sees or stores it.
+systemctl --no-wall suspend`. ssh runs the command with a terminal, so `sudo`
+can ask for `deck`'s password; `wake` never sees or stores it.
+
+```console
+$ wake jiji --sleep
+➜ jiji asking it to sleep · ssh deck@jiji.home.arpa
+[sudo] password for deck:
+✔ jiji sleep request accepted
+```
+
+`--no-wall` skips systemd's "The system will suspend now!" broadcast, and ssh
+runs with `LogLevel=ERROR`, so it prints errors but not notices like
+"Connection to jiji.home.arpa closed."
 
 `wake` doesn't probe Jiji before or after, because a port that doesn't answer
 could just as well be a network that can't reach it. ssh and `sudo` print
