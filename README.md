@@ -31,6 +31,15 @@ For a MAC address with no preset, `wake` only waits if you provide
 already answer (`--force` sends anyway). The machine running `wake` is always
 skipped, so `wake all` works the same from every machine.
 
+Each send is a burst of three magic packets, 50 ms apart, for every MAC of
+the target. While waiting for its service check, `wake` repeats that burst
+about every two seconds until the check answers or the wait expires. This
+gives sleeping Wi-Fi receivers more chances to receive a packet; no relay
+through another machine is used. Transient retry-send errors don't stop the
+wait after the initial send succeeds. IPMI power-on is requested only once.
+With `-W`/`--no-wait`, or without a service check, only the initial burst is
+sent.
+
 Exit codes: `0` sent (or awake), `1` a machine didn't answer within the timeout
 or a send failed, `2` bad arguments, `130` interrupted. With `--sleep`: `0` the
 machine accepted the sleep request, `1` ssh or the remote command failed.

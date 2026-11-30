@@ -36,22 +36,51 @@ pub fn probe(addr: SocketAddrV4, timeout: Duration) -> io::Result<()> {
     TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout).map(drop)
 }
 
-/// Polls `addr` until it accepts a TCP connection or `timeout` elapses.
-pub fn wait_until_up(addr: SocketAddrV4, timeout: Duration) -> Result<Duration, String> {
+/// Polls `addr`, retrying the wake burst every two seconds until it answers.
+pub fn wait_until_up(
+    addr: SocketAddrV4,
+    timeout: Duration,
+    resend: impl FnMut(),
+) -> Result<Duration, String> {
+    wait_with_retry(timeout, |budget| probe(addr, budget), resend)
+}
+
+fn wait_with_retry(
+    timeout: Duration,
+    mut check: impl FnMut(Duration) -> io::Result<()>,
+    mut resend: impl FnMut(),
+) -> Result<Duration, String> {
+    let retry_interval = Duration::from_secs(2);
     let start = Instant::now();
+    let mut next_retry = start + retry_interval;
     let mut last_error = String::from("no answer");
     loop {
+        if start.elapsed() >= timeout {
+            return Err(last_error);
+        }
+        if Instant::now() >= next_retry {
+            resend();
+            next_retry = Instant::now() + retry_interval;
+        }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Err(last_error);
         }
         let attempt = Instant::now();
-        match probe(addr, remaining.min(Duration::from_secs(1))) {
+        let budget = remaining
+            .min(Duration::from_secs(1))
+            .min(next_retry.saturating_duration_since(attempt));
+        if budget.is_zero() {
+            continue;
+        }
+        match check(budget) {
             Ok(()) => return Ok(start.elapsed()),
             Err(e) => last_error = e.to_string(),
         }
         // Refused/unreachable errors return at once; don't spin on them.
-        let pause = Duration::from_millis(500).saturating_sub(attempt.elapsed());
+        let pause = Duration::from_millis(500)
+            .saturating_sub(attempt.elapsed())
+            .min(next_retry.saturating_duration_since(Instant::now()));
         thread::sleep(pause.min(timeout.saturating_sub(start.elapsed())));
     }
 }
@@ -116,10 +145,50 @@ mod tests {
         let SocketAddr::V4(open) = listener.local_addr().unwrap() else {
             unreachable!()
         };
-        assert!(wait_until_up(open, Duration::from_secs(2)).is_ok());
+        assert!(wait_until_up(open, Duration::from_secs(2), || panic!("already up")).is_ok());
         drop(listener);
         let start = Instant::now();
-        assert!(wait_until_up(open, Duration::from_millis(700)).is_err());
+        assert!(wait_until_up(open, Duration::from_millis(700), || panic!("too soon")).is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wait_retries_until_a_later_burst_wakes_the_target() {
+        use std::cell::Cell;
+
+        let retries = Cell::new(0);
+        let start = Instant::now();
+        let mut sent_at = Vec::new();
+        let result = wait_with_retry(
+            Duration::from_secs(7),
+            |budget| {
+                assert!(!budget.is_zero() && budget <= Duration::from_secs(1));
+                if retries.get() == 2 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                }
+            },
+            || {
+                retries.set(retries.get() + 1);
+                sent_at.push(start.elapsed());
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(sent_at.len(), 2);
+        assert!(sent_at[0] >= Duration::from_secs(2));
+        assert!(sent_at[1] - sent_at[0] >= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn wait_stops_retrying_at_the_deadline_and_keeps_the_probe_error() {
+        let mut retries = 0;
+        let result = wait_with_retry(
+            Duration::from_millis(2200),
+            |_| Err(io::Error::new(io::ErrorKind::TimedOut, "check timed out")),
+            || retries += 1,
+        );
+        assert_eq!(result, Err("check timed out".into()));
+        assert_eq!(retries, 1);
     }
 }

@@ -369,7 +369,12 @@ fn wake_one(cli: &Cli, ui: &Ui, t: &Target) -> bool {
         return true;
     };
     let pb = ui.spinner(name, format!("waiting for {service} on {addr}"));
-    let result = net::wait_until_up(addr, cli.wait);
+    let result = net::wait_until_up(addr, cli.wait, || {
+        for mac in &t.macs {
+            // The initial burst succeeded; retries are best-effort for each MAC.
+            let _ = net::send_magic_packet(mac, dest);
+        }
+    });
     pb.finish_and_clear();
     match result {
         Ok(after) => {
