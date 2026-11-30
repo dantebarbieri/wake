@@ -32,8 +32,8 @@ pub fn send_magic_packet(mac: &[u8; 6], dest: SocketAddrV4) -> io::Result<()> {
     Ok(())
 }
 
-pub fn probe(addr: SocketAddrV4, timeout: Duration) -> io::Result<()> {
-    TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout).map(drop)
+pub fn probe(addr: impl Into<SocketAddr>, timeout: Duration) -> io::Result<()> {
+    TcpStream::connect_timeout(&addr.into(), timeout).map(drop)
 }
 
 /// Polls `addr`, retrying the wake burst every two seconds until it answers.

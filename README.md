@@ -17,7 +17,8 @@ wake totoro              wake Totoro and wait up to 240 s for RDP
 wake totoro -w 60        wait up to 60 s instead
 wake totoro -W           send without waiting for a reply (--no-wait)
 wake jiji                wake Jiji over Wi-Fi and wait up to 240 s for SSH
-wake jiji --sleep        ask Jiji's running Steam client to sleep over SSH
+wake jiji --sleep        ask Steam to sleep, then check whether SSH stays offline
+wake jiji --sleep -W     ask Steam to sleep without checking afterwards
 wake all                 wake every machine except this one
 wake status              show which machines are up
 wake list                show the presets
@@ -42,7 +43,8 @@ sent.
 
 Exit codes: `0` sent (or awake), `1` a machine didn't answer within the timeout
 or a send failed, `2` bad arguments, `130` interrupted. With `--sleep`: `0` the
-machine accepted the sleep request, `1` ssh or the remote command failed.
+request succeeded and SSH stayed unreachable (or just the request succeeded
+with `-W`); `1` the request failed or sleep wasn't confirmed.
 
 ## Machines
 
@@ -81,21 +83,35 @@ and won't fall back to suspending the OS directly.
 ```console
 $ wake jiji --sleep
 ➜ jiji asking it to sleep · ssh deck@jiji.home.arpa
-✔ jiji sleep request accepted
+✔ jiji SSH stayed unreachable for 5s · consistent with sleep
 ```
 
 On Jiji, `wake` checks for `deck`'s Steam process and its session pipe, then
 uses `systemd-run --user` to run `/usr/lib/steam/steam -ifrunning
-steam://shortpowerpress` in a transient service. It waits for the launcher
-to exit, not for the machine to sleep. It installs no service or timer.
+steam://shortpowerpress` in a transient service. It sends the request only
+once, with no wake packets, persistent service or timer.
 
-- `sleep request accepted` (exit `0`): the launcher exited successfully
-  after the session check. This isn't confirmation of suspend: Steam can
-  defer sleep, for example during downloads.
-- `sleep request failed` (exit `1`): Steam wasn't running or ready, or the
-  user service or launcher failed.
-- `sleep request unconfirmed` (exit `1`): ssh failed or the connection
-  dropped, so Jiji may or may not have gone to sleep.
+By default, `wake` first resolves `jiji.home.arpa` and picks an address that
+accepts a direct TCP connection on port 22. If none answers, it doesn't send
+the request. It uses that same IP and port for authenticated SSH and subsequent
+checks, whether on the LAN or the tailnet. After the launcher exits successfully,
+it checks about once a second (500 ms per attempt) for up to **15 seconds**.
+Five seconds of consecutive missed checks is consistent with sleep (exit `0`);
+any reply resets that streak. An awake or quickly resumed machine won't pass
+just because one check failed. A network outage or stopped SSH server can
+look the same as sleep; this is not a power-state reading.
+
+If SSH keeps answering or the final outage is too short, sleep is **not
+confirmed** (exit `1`). Steam can defer sleep, so a reachable port alone is
+not an early failure signal. A remote prerequisite or launcher failure returns
+immediately (exit `1`); an SSH failure or disconnect without the remote exit
+status returns **request unconfirmed** (exit `1`) without polling. The 15 s
+window starts after dispatch, not during DNS resolution, login or launch.
+
+`--sleep -W` (`--no-wait`) skips both the direct TCP baseline and subsequent
+checks. It uses the original SSH destination and reports `sleep request
+accepted` (exit `0`) only if the remote launcher exits successfully. Use this
+mode if you reach Jiji through an SSH proxy rather than a direct route.
 
 It works from any machine with `wake` and an OpenSSH client, including
 Windows, at home or over Tailscale: ssh connects to `jiji.home.arpa`, which
@@ -111,7 +127,7 @@ authentication: a machine whose key isn't authorized on Jiji fails with
 
 Only presets with a sleep command accept `--sleep` (just `jiji`, by name,
 alias, or MAC); other presets, `all`, and other MAC addresses are rejected, as
-are `-w`, `-W`, `--force`, `--check`, `--broadcast` and `--port`. Unlike
+are `-w`, `--force`, `--check`, `--broadcast` and `--port`. Unlike
 waking, the machine running `wake` isn't skipped.
 
 ## Install
