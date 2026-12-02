@@ -19,6 +19,7 @@ wake totoro -W           send without waiting for a reply (--no-wait)
 wake jiji                wake Jiji over Wi-Fi and wait up to 240 s for SSH
 wake jiji --sleep        ask Steam to sleep, then check whether SSH stays offline
 wake jiji --sleep -W     ask Steam to sleep without checking afterwards
+wake totoro --sleep      hibernate Totoro, then check whether SSH stays offline
 wake all                 wake every machine except this one
 wake status              show which machines are up
 wake list                show the presets
@@ -44,7 +45,7 @@ sent.
 Exit codes: `0` sent (or awake), `1` a machine didn't answer within the timeout
 or a send failed, `2` bad arguments, `130` interrupted. With `--sleep`: `0` the
 request succeeded and SSH stayed unreachable (or just the request succeeded
-with `-W`); `1` the request failed or sleep wasn't confirmed.
+with `-W`); `1` the request failed or sleep/hibernation wasn't confirmed.
 
 ## Machines
 
@@ -59,8 +60,10 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 `windows` remain aliases for `totoro`; output always uses the canonical name.
 `steam`, `steam-machine`, and `steamos` are aliases for `jiji`.
 
-- **totoro** wakes from sleep, hibernate, or shutdown over its wired Ethernet
-  adapter (Wi-Fi can't receive the packet when it's off).
+- **totoro** wakes from sleep or shutdown over its wired Ethernet adapter
+  (Wi-Fi can't receive the packet when it's off); wake from hibernation
+  hasn't been verified. `wake totoro --sleep` hibernates it
+  ([Sleep](#sleep)).
 - **no-face** wakes only from sleep: Apple Silicon Macs can't be woken from a
   full shutdown.
 - **calcifer** gets the packet on both bonded NICs' permanent MACs, because the
@@ -75,10 +78,9 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 
 ## Sleep
 
-`wake jiji --sleep` sends Steam's short power-button action over SSH. As of
-0.1.7 it asks the running Steam client to prepare for sleep rather than
-calling `sudo systemctl suspend`. It doesn't need sudo or a remote terminal,
-and won't fall back to suspending the OS directly.
+`--sleep` asks a machine to power down over SSH, then checks that SSH goes
+offline. `jiji` sleeps and `totoro` hibernates; `no-face` and `calcifer` are
+always-on servers and don't support it.
 
 ```console
 $ wake jiji --sleep
@@ -86,49 +88,97 @@ $ wake jiji --sleep
 ✔ jiji SSH stayed unreachable for 5s · consistent with sleep
 ```
 
+### Jiji
+
+`wake jiji --sleep` sends Steam's short power-button action over SSH. As of
+0.1.7 it asks the running Steam client to prepare for sleep rather than
+calling `sudo systemctl suspend`. It doesn't need sudo or a remote terminal,
+and won't fall back to suspending the OS directly.
+
 On Jiji, `wake` checks for `deck`'s Steam process and its session pipe, then
 uses `systemd-run --user` to run `/usr/lib/steam/steam -ifrunning
 steam://shortpowerpress` in a transient service. It sends the request only
 once, with no wake packets, persistent service or timer.
 
-By default, `wake` first resolves `jiji.home.arpa` and picks an address that
-accepts a direct TCP connection on port 22. If none answers, it doesn't send
-the request. It uses that same IP and port for authenticated SSH and subsequent
-checks, whether on the LAN or the tailnet. After the launcher exits successfully,
-it checks about once a second (500 ms per attempt) for up to **15 seconds**.
-Five seconds of consecutive missed checks is consistent with sleep (exit `0`);
-any reply resets that streak. An awake or quickly resumed machine won't pass
-just because one check failed. A network outage or stopped SSH server can
-look the same as sleep; this is not a power-state reading.
+### Totoro
+
+`wake totoro --sleep` hibernates Totoro: Windows saves memory to disk and
+powers off, so open apps come back on the next boot, and unlike sleep the
+case and motherboard lighting go dark. It runs a short Windows PowerShell
+script, sent as `-EncodedCommand` so the remote login shell and execution
+policy don't matter. The script checks that hibernation is allowed, then
+starts `shutdown /h` in a detached process two seconds later, so ssh gets
+the exit status first. If hibernation is off, it fails right away with
+`hibernate request failed · hibernation is off (run powercfg /h on as
+administrator)`.
+
+Totoro needs the OpenSSH Server on port 22, hibernation enabled
+(`powercfg /h on`), and each sending machine's public key in
+`C:\ProgramData\ssh\administrators_authorized_keys`, because `Dante` is an
+administrator and Windows ignores `~\.ssh\authorized_keys` for administrators.
+
+When `wake` runs on Totoro itself, it can't watch itself go offline: it
+reports `hibernate request accepted` without checking, and handles Totoro
+after any other `--sleep` targets.
+
+### Checks
+
+By default, `wake` first resolves the preset's SSH host (`jiji.home.arpa` or
+`totoro.home.arpa`) and picks an address that accepts a direct TCP connection
+on port 22. If none answers, it doesn't send the request. It uses that same
+IP and port for authenticated SSH and subsequent checks, whether on the LAN
+or the tailnet. After the remote command exits successfully, it checks about
+once a second (500 ms per attempt) for up to **15 seconds** (**30** for
+hibernation, which writes memory to disk first). Five seconds of consecutive
+missed checks is consistent with sleep (exit `0`); any reply resets that
+streak. An awake or quickly resumed machine won't pass just because one check
+failed. A network outage or stopped SSH server can look the same as sleep;
+this is not a power-state reading.
 
 If SSH keeps answering or the final outage is too short, sleep is **not
 confirmed** (exit `1`). Steam can defer sleep, so a reachable port alone is
 not an early failure signal. A remote prerequisite or launcher failure returns
 immediately (exit `1`); an SSH failure or disconnect without the remote exit
-status returns **request unconfirmed** (exit `1`) without polling. The 15 s
-window starts after dispatch, not during DNS resolution, login or launch.
+status returns **request unconfirmed** (exit `1`) without polling. The window
+starts after dispatch, not during DNS resolution, login or launch.
 
 `--sleep -W` (`--no-wait`) skips both the direct TCP baseline and subsequent
 checks. It uses the original SSH destination and reports `sleep request
-accepted` (exit `0`) only if the remote launcher exits successfully. Use this
-mode if you reach Jiji through an SSH proxy rather than a direct route.
+accepted` (exit `0`) only if the remote command exits successfully. Use this
+mode if you reach the machine through an SSH proxy rather than a direct route.
+
+Errors are one line, with ssh's own output summarized, for example:
+
+```text
+✘ jiji sleep request not sent · ssh isn't installed (install an OpenSSH client)
+✘ jiji sleep request not sent · couldn't connect to jiji.home.arpa:22 (timed out)
+✘ totoro hibernate request not sent · this machine's SSH key isn't authorized for Dante@totoro.home.arpa
+✘ totoro hibernate request not sent · totoro.home.arpa's host key doesn't match the one pinned in wake
+✘ jiji sleep request failed · Steam is not running or ready for deck
+```
+
+### SSH
 
 It works from any machine with `wake` and an OpenSSH client, including
-Windows, at home or over Tailscale: ssh connects to `jiji.home.arpa`, which
-resolves to `192.168.50.9` on the LAN and to Jiji's Tailscale address on the
+Windows, at home or over Tailscale: ssh connects to `<name>.home.arpa`, which
+resolves to the LAN address at home and to the Tailscale address on the
 tailnet. The preset's LAN IP is never used for `--sleep`, and it doesn't need
-a `Host jiji` entry in `~/.ssh/config` or a known_hosts entry. `wake` ships
-Jiji's ED25519 host key (`SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI`)
-and tells ssh to trust only that key, so a reinstalled Jiji fails with `Host
-key verification failed` until the key in [`src/presets.rs`](src/presets.rs) is
-updated. ssh still uses your keys and agent, but only public-key
-authentication: a machine whose key isn't authorized on Jiji fails with
-`Permission denied (publickey)` instead of asking for a password.
+a `Host` entry in `~/.ssh/config` or a known_hosts entry. `wake` ships each
+machine's ED25519 host key and tells ssh to trust only that key, so a
+reinstalled machine fails until its key in [`src/presets.rs`](src/presets.rs)
+is updated:
 
-Only presets with a sleep command accept `--sleep` (just `jiji`, by name,
-alias, or MAC); other presets, `all`, and other MAC addresses are rejected, as
-are `-w`, `--force`, `--check`, `--broadcast` and `--port`. Unlike
-waking, the machine running `wake` isn't skipped.
+| Preset | User | Host key |
+|---|---|---|
+| `jiji` | `deck` | `SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI` |
+| `totoro` | `Dante` | `SHA256:lXXYWYmOKqyWoa9z2pkMSC3WUcQ6vD41MPNV8aTnnbg` |
+
+ssh still uses your keys and agent, but only public-key authentication: a
+machine whose key isn't authorized fails instead of asking for a password.
+
+Only presets with a sleep command accept `--sleep` (`totoro` and `jiji`, by
+name, alias, or MAC); other presets, `all`, and other MAC addresses are
+rejected, as are `-w`, `--force`, `--check`, `--broadcast` and `--port`.
 
 ## Install
 

@@ -39,6 +39,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake all -w 60        Wake every other machine, wait up to 60 s
   wake jiji --sleep     Ask Steam to sleep and check that SSH stays offline
   wake jiji --sleep -W  Ask Steam to sleep without checking afterwards
+  wake totoro --sleep   Hibernate Totoro and check that SSH stays offline
   wake status           Show which machines are up
   wake list             Show the presets";
 
@@ -77,7 +78,7 @@ struct Cli {
     #[arg(short, long)]
     force: bool,
 
-    /// Request sleep over SSH and check for sustained loss of connectivity (up to 15 s)
+    /// Ask the machine to sleep over SSH (Totoro hibernates), then check that SSH stays offline
     #[arg(long, requires = "targets",
           conflicts_with_all = ["wait", "check", "force", "broadcast", "port"])]
     sleep: bool,
@@ -185,7 +186,7 @@ fn resolve(
 }
 
 /// Like `resolve`, for `--sleep`: every target must be a preset that supports
-/// it. This machine isn't skipped: its preset IP may be in use on another network.
+/// it. The machine running `wake` isn't skipped; see `sleep_order`.
 fn resolve_sleep(args: &[String]) -> Result<Vec<(&'static Preset, &'static Sleep)>, String> {
     let supported: Vec<_> = PRESETS
         .iter()
@@ -472,26 +473,59 @@ fn ipmi_power_on(ui: &Ui, name: &str, bmc: Ipv4Addr) {
 }
 
 fn sleep(cli: &Cli) -> Result<bool, String> {
-    let targets = resolve_sleep(&cli.targets)?;
-    let width = targets.iter().map(|(p, _)| p.name.len()).max().unwrap_or(0);
+    let targets = sleep_order(resolve_sleep(&cli.targets)?, &net::local_macs());
+    let width = targets
+        .iter()
+        .map(|(p, _, _)| p.name.len())
+        .max()
+        .unwrap_or(0);
     let ui = Ui::new(cli.quiet, width);
     let mut ok = true;
-    for (p, s) in targets {
-        ok &= sleep_one(&ui, "ssh", p.name, s, p.check.0, cli.no_wait);
+    for (p, s, me) in targets {
+        ok &= sleep_one(&ui, "ssh", p.name, s, cli.no_wait, me);
     }
     Ok(ok)
 }
 
-fn sleep_one(ui: &Ui, ssh: &str, name: &str, sleep: &Sleep, port: u16, no_wait: bool) -> bool {
+/// Flags the machine running `wake` and moves it last, so it doesn't sleep
+/// before the others' requests and checks are done.
+fn sleep_order(
+    targets: Vec<(&'static Preset, &'static Sleep)>,
+    local: &std::collections::HashSet<[u8; 6]>,
+) -> Vec<(&'static Preset, &'static Sleep, bool)> {
+    let mut targets: Vec<_> = targets
+        .into_iter()
+        .map(|(p, s)| (p, s, p.macs.iter().any(|m| local.contains(m))))
+        .collect();
+    targets.sort_by_key(|(_, _, me)| *me);
+    targets
+}
+
+/// A machine can't watch itself go offline, so `this_machine` skips the checks.
+fn sleep_one(
+    ui: &Ui,
+    ssh: &str,
+    name: &str,
+    sleep: &Sleep,
+    no_wait: bool,
+    this_machine: bool,
+) -> bool {
     ui.line(
         style(SENT).cyan(),
         name,
         format!(
-            "asking it to sleep {}",
-            style(format!("· ssh {}@{}", sleep.user, sleep.host)).dim()
+            "asking it to {} {}",
+            sleep.mode.verb(),
+            style(format!(
+                "· ssh {}@{}{}",
+                sleep.user,
+                sleep.host,
+                if this_machine { " · this machine" } else { "" }
+            ))
+            .dim()
         ),
     );
-    match request_sleep(ui, ssh, name, sleep, port, no_wait) {
+    match request_sleep(ui, ssh, name, sleep, no_wait || this_machine) {
         Ok(msg) => {
             ui.line(style(OK).green(), name, msg);
             true
@@ -508,43 +542,48 @@ fn request_sleep(
     ssh: &str,
     name: &str,
     sleep: &Sleep,
-    port: u16,
     no_wait: bool,
-) -> Result<&'static str, String> {
+) -> Result<String, String> {
+    let (verb, noun) = (sleep.mode.verb(), sleep.mode.noun());
+    let request = |what: &str, reason: Option<String>| match reason {
+        Some(reason) => format!("{verb} request {what} · {reason}"),
+        None => format!("{verb} request {what}"),
+    };
     let endpoint = if no_wait {
         None
     } else {
+        // Local before remote, so a missing ssh isn't reported as a network problem.
+        ssh::installed(ssh).map_err(|e| request("not sent", Some(e)))?;
         Some(
-            sleep_check::reachable_endpoint(sleep.host, port).map_err(|e| {
-                format!(
-                    "sleep request not sent · couldn't reach {}:{port}: {e}",
-                    sleep.host
-                )
-            })?,
+            sleep_check::reachable_endpoint(sleep.host, sleep.port)
+                .map_err(|e| request("not sent", Some(e)))?,
         )
     };
-    match ssh::run(ssh, name, sleep, port, endpoint)?.code() {
-        Some(0) => (),
+    match ssh::run(ssh, name, sleep, endpoint) {
+        ssh::Outcome::Accepted => (),
+        ssh::Outcome::NotSent(reason) => return Err(request("not sent", Some(reason))),
+        ssh::Outcome::Failed(reason) => return Err(request("failed", reason)),
         // No remote exit status: later loss of connectivity cannot prove dispatch.
-        Some(255) | None => return Err("sleep request unconfirmed".into()),
-        Some(_) => return Err("sleep request failed".into()),
+        ssh::Outcome::Unconfirmed(reason) => return Err(request("unconfirmed", reason)),
     }
     let Some(addr) = endpoint else {
-        return Ok("sleep request accepted");
+        return Ok(request("accepted", None));
     };
-    let pb = ui.spinner(name, format!("checking for sleep · SSH on {addr}"));
-    let observation = sleep_check::observe(addr);
+    let window = sleep.mode.window();
+    let pb = ui.spinner(name, format!("checking for {noun} · SSH on {addr}"));
+    let observation = sleep_check::observe(addr, window);
     pb.finish_and_clear();
     match observation {
-        sleep_check::Observation::SustainedLoss => {
-            Ok("SSH stayed unreachable for 5s · consistent with sleep")
-        }
-        sleep_check::Observation::StillReachable => {
-            Err("sleep not confirmed · SSH still answers after 15s".into())
-        }
-        sleep_check::Observation::BriefLoss => {
-            Err("sleep not confirmed · SSH didn't stay unreachable for 5s".into())
-        }
+        sleep_check::Observation::SustainedLoss => Ok(format!(
+            "SSH stayed unreachable for 5s · consistent with {noun}"
+        )),
+        sleep_check::Observation::StillReachable => Err(format!(
+            "{noun} not confirmed · SSH still answers after {}",
+            secs(window)
+        )),
+        sleep_check::Observation::BriefLoss => Err(format!(
+            "{noun} not confirmed · SSH didn't stay unreachable for 5s"
+        )),
     }
 }
 
@@ -573,7 +612,11 @@ fn list() {
                 p.ip,
                 p.check.0,
                 p.aliases.join(", "),
-                if p.sleep.is_some() { " · --sleep" } else { "" }
+                match p.sleep.as_ref().map(|s| s.mode) {
+                    Some(presets::Mode::Sleep) => " · --sleep",
+                    Some(presets::Mode::Hibernate) => " · --sleep (hibernate)",
+                    None => "",
+                }
             ))
             .dim()
         );
@@ -748,13 +791,21 @@ mod tests {
     #[test]
     fn sleep_accepts_only_presets_that_support_it() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let targets = resolve_sleep(&args(&["jiji", "Steam", "5C:BA:75:EA:85:9B"])).unwrap();
+        let targets = resolve_sleep(&args(&[
+            "jiji",
+            "Steam",
+            "pc",
+            "5C:BA:75:EA:85:9B",
+            "totoro",
+        ]))
+        .unwrap();
         assert_eq!(
             targets.iter().map(|(p, _)| p.name).collect::<Vec<_>>(),
-            ["jiji"]
+            ["jiji", "totoro"]
         );
         for (target, want) in [
-            ("totoro", "`totoro` can't be put to sleep"),
+            ("no-face", "`no-face` can't be put to sleep"),
+            ("server", "`calcifer` can't be put to sleep"),
             (
                 "02:11:22:33:44:55",
                 "`02:11:22:33:44:55` can't be put to sleep",
@@ -763,17 +814,35 @@ mod tests {
         ] {
             let err = resolve_sleep(&args(&["jiji", target])).err().unwrap();
             assert!(err.contains(want), "{err}");
-            assert!(err.contains("works with: jiji"), "{err}");
+            assert!(err.contains("works with: totoro, jiji"), "{err}");
         }
     }
 
-    /// An executable shell script standing in for ssh.
+    #[test]
+    fn sleep_sends_this_machine_its_request_last() {
+        let args = ["totoro", "jiji"].map(String::from);
+        let local = HashSet::from([PRESETS[0].macs[0]]);
+        let order = sleep_order(resolve_sleep(&args).unwrap(), &local);
+        assert_eq!(
+            order
+                .iter()
+                .map(|(p, _, me)| (p.name, *me))
+                .collect::<Vec<_>>(),
+            [("jiji", false), ("totoro", true)]
+        );
+    }
+
+    /// An executable shell script standing in for ssh, which `ssh -V` finds.
     #[cfg(unix)]
     fn fake_ssh(name: &str, body: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path =
             std::env::temp_dir().join(format!("wake-test-ssh-{name}-{}", std::process::id()));
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = -V ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -789,56 +858,100 @@ mod tests {
             ..*jiji.sleep.as_ref().unwrap()
         };
         let lost = fake_ssh("255", "echo 'ssh: connection lost' >&2; exit 255");
+        let denied = fake_ssh(
+            "denied",
+            "echo 'deck@jiji.invalid: Permission denied (publickey).' >&2; exit 255",
+        );
+        let steam = fake_ssh(
+            "steam",
+            "echo 'Steam is not running or ready for deck' >&2; exit 1",
+        );
         let killed = fake_ssh("killed", "kill -TERM $$");
         for (ssh, want) in [
             ("true", Ok("sleep request accepted")),
             ("false", Err("sleep request failed")),
-            (lost.to_str().unwrap(), Err("sleep request unconfirmed")),
+            (
+                steam.to_str().unwrap(),
+                Err("sleep request failed · Steam is not running or ready for deck"),
+            ),
+            (
+                lost.to_str().unwrap(),
+                Err("sleep request unconfirmed · connection lost"),
+            ),
+            (
+                denied.to_str().unwrap(),
+                Err("sleep request not sent · this machine's SSH key isn't authorized for deck@jiji.invalid"),
+            ),
             (killed.to_str().unwrap(), Err("sleep request unconfirmed")),
             (
                 "/nonexistent/ssh",
-                Err("ssh isn't installed (it needs an OpenSSH client)"),
+                Err("sleep request not sent · ssh isn't installed (install an OpenSSH client)"),
             ),
         ] {
             assert_eq!(
-                request_sleep(&ui, ssh, "jiji", &unreachable, 22, true),
-                want.map_err(String::from),
+                request_sleep(&ui, ssh, "jiji", &unreachable, true),
+                want.map(String::from).map_err(String::from),
                 "{ssh}"
             );
         }
-        std::fs::remove_file(lost).unwrap();
-        std::fs::remove_file(killed).unwrap();
+        for path in [lost, denied, steam, killed] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_sleep_reports_a_missing_ssh_before_the_network() {
+        let ui = Ui::new(true, 4);
+        let jiji = presets::find("jiji").unwrap().sleep.as_ref().unwrap();
+        let unreachable = Sleep {
+            host: "jiji.invalid",
+            ..*jiji
+        };
+        assert_eq!(
+            request_sleep(&ui, "/nonexistent/ssh", "jiji", &unreachable, false).unwrap_err(),
+            "sleep request not sent · ssh isn't installed (install an OpenSSH client)"
+        );
+        assert_eq!(
+            request_sleep(&ui, "true", "jiji", &unreachable, false).unwrap_err(),
+            "sleep request not sent · can't resolve jiji.invalid"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn sleep_connects_to_the_split_dns_name_not_the_lan_ip() {
         let ui = Ui::new(true, 4);
-        let jiji = presets::find("jiji").unwrap();
         let out = std::env::temp_dir().join(format!("wake-test-ssh-args-{}", std::process::id()));
         let record = fake_ssh(
             "record",
             &format!("printf '%s\\n' \"$@\" > '{}'", out.display()),
         );
-        assert!(sleep_one(
-            &ui,
-            record.to_str().unwrap(),
-            jiji.name,
-            jiji.sleep.as_ref().unwrap(),
-            jiji.check.0,
-            true,
-        ));
-        let args = std::fs::read_to_string(&out).unwrap();
+        for (name, user) in [("jiji", "deck"), ("totoro", "Dante")] {
+            let preset = presets::find(name).unwrap();
+            let sleep = preset.sleep.as_ref().unwrap();
+            assert!(sleep_one(
+                &ui,
+                record.to_str().unwrap(),
+                preset.name,
+                sleep,
+                true,
+                false,
+            ));
+            let args = std::fs::read_to_string(&out).unwrap();
+            let args: Vec<_> = args.lines().collect();
+            let host = format!("{name}.home.arpa");
+            assert_eq!(
+                args[args.len() - 2..],
+                [host.as_str(), ssh::command_line(sleep.command).as_str()]
+            );
+            assert!(args.windows(2).any(|w| w == ["-l", user]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-p", "22"]), "{args:?}");
+            let ip = preset.ip.to_string();
+            assert!(!args.iter().any(|a| a.contains(&ip)), "{args:?}");
+        }
         std::fs::remove_file(out).unwrap();
         std::fs::remove_file(record).unwrap();
-        let args: Vec<_> = args.lines().collect();
-        assert_eq!(
-            args[args.len() - 2..],
-            ["jiji.home.arpa", jiji.sleep.as_ref().unwrap().command]
-        );
-        assert!(args.windows(2).any(|w| w == ["-l", "deck"]), "{args:?}");
-        assert!(args.windows(2).any(|w| w == ["-p", "22"]), "{args:?}");
-        assert!(!args.iter().any(|a| a.contains("192.168.50.9")), "{args:?}");
     }
 
     #[cfg(unix)]
@@ -847,12 +960,14 @@ mod tests {
         use std::net::TcpListener;
 
         let ui = Ui::new(true, 4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let sleep = Sleep {
             host: "127.0.0.1",
+            port: listener.local_addr().unwrap().port(),
             ..*presets::find("jiji").unwrap().sleep.as_ref().unwrap()
         };
-        let listener = TcpListener::bind((sleep.host, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = sleep.port;
+        let command = ssh::command_line(sleep.command);
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("args");
         let run = |status| {
@@ -863,7 +978,7 @@ mod tests {
                     log.display()
                 ),
             );
-            let result = request_sleep(&ui, ssh.to_str().unwrap(), "jiji", &sleep, port, false);
+            let result = request_sleep(&ui, ssh.to_str().unwrap(), "jiji", &sleep, false);
             std::fs::remove_file(ssh).unwrap();
             result.unwrap_err()
         };
@@ -877,11 +992,11 @@ mod tests {
             assert!(args.contains(&"Hostname=127.0.0.1"));
             assert!(args.contains(&"HostKeyAlias=jiji"));
             assert!(args.windows(2).any(|w| w == ["-p", &port.to_string()]));
-            assert_eq!(args.iter().filter(|a| **a == sleep.command).count(), 1);
+            assert_eq!(args.iter().filter(|a| **a == command).count(), 1);
             std::fs::remove_file(&log).unwrap();
         }
         drop(listener);
-        assert!(run(0).starts_with("sleep request not sent"));
+        assert!(run(0).starts_with("sleep request not sent · couldn't connect to 127.0.0.1:"));
         assert!(!log.exists());
     }
 
@@ -891,9 +1006,9 @@ mod tests {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let sleep = Sleep {
             host: "127.0.0.1",
+            port: listener.local_addr().unwrap().port(),
             ..*presets::find("jiji").unwrap().sleep.as_ref().unwrap()
         };
         // Answer the baseline and one post-dispatch probe before going offline.
@@ -901,7 +1016,7 @@ mod tests {
             listener.accept().unwrap();
             listener.accept().unwrap();
         });
-        let result = request_sleep(&Ui::new(true, 4), "true", "jiji", &sleep, port, false);
+        let result = request_sleep(&Ui::new(true, 4), "true", "jiji", &sleep, false);
         assert_eq!(
             result.unwrap(),
             "SSH stayed unreachable for 5s · consistent with sleep"

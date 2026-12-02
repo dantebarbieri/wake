@@ -2,19 +2,81 @@
 //! Jiji wakes from sleep over Wi-Fi, while the other presets use wired NICs.
 
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 pub const LAN_BROADCAST: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 255);
 pub const WOL_PORT: u16 = 9;
 
-/// How `wake <name> --sleep` requests sleep over SSH on the preset's check port.
+/// How `wake <name> --sleep` asks the machine to sleep over SSH.
 pub struct Sleep {
     /// A name that resolves both at home and over Tailscale, unlike `ip`.
     pub host: &'static str,
     pub user: &'static str,
+    /// The SSH port, also used to check that the machine went offline.
+    pub port: u16,
     /// The machine's public host key, as in known_hosts: `<type> <base64>`.
     pub host_key: &'static str,
-    pub command: &'static str,
+    pub mode: Mode,
+    pub command: Remote,
 }
+
+/// The power state `--sleep` requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Sleep,
+    Hibernate,
+}
+
+impl Mode {
+    pub fn verb(self) -> &'static str {
+        match self {
+            Mode::Sleep => "sleep",
+            Mode::Hibernate => "hibernate",
+        }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Mode::Sleep => "sleep",
+            Mode::Hibernate => "hibernation",
+        }
+    }
+
+    /// How long to watch for SSH to go offline after the request is accepted.
+    /// Hibernation first writes memory to disk, so it gets longer.
+    pub fn window(self) -> Duration {
+        match self {
+            Mode::Sleep => Duration::from_secs(15),
+            Mode::Hibernate => Duration::from_secs(30),
+        }
+    }
+}
+
+/// The command `--sleep` runs on the machine.
+#[derive(Clone, Copy, Debug)]
+pub enum Remote {
+    /// A POSIX shell command line.
+    Shell(&'static str),
+    /// A Windows PowerShell script, sent encoded so any login shell passes it through intact.
+    PowerShell(&'static str),
+}
+
+/// Exits 1 with one line on stderr if Totoro can't hibernate. Otherwise it hands
+/// `shutdown /h` to a detached process and exits 0.
+const TOTORO_HIBERNATE: &str = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    Add-Type -Namespace Wake -Name Power -MemberDefinition '[DllImport("powrprof.dll")] public static extern bool IsPwrHibernateAllowed();'
+    if (-not [Wake.Power]::IsPwrHibernateAllowed()) {
+        throw 'hibernation is off (run powercfg /h on as administrator)'
+    }
+    # Detached and delayed, so ssh gets the exit status before the network goes down.
+    Start-Process powershell.exe '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 2; shutdown.exe /h' -WindowStyle Hidden
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"#;
 
 pub struct Preset {
     pub name: &'static str,
@@ -26,7 +88,7 @@ pub struct Preset {
     pub check: (u16, &'static str),
     /// BMC that can power the machine on over IPMI.
     pub bmc: Option<Ipv4Addr>,
-    /// Supports `--sleep`; `check` must then be the machine's SSH port.
+    /// Supports `--sleep`.
     pub sleep: Option<Sleep>,
     /// Shown when the machine doesn't come up.
     pub hint: &'static str,
@@ -41,7 +103,15 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 180),
         check: (3389, "RDP"),
         bmc: None,
-        sleep: None,
+        sleep: Some(Sleep {
+            host: "totoro.home.arpa",
+            user: "Dante",
+            port: 22,
+            // SHA256:lXXYWYmOKqyWoa9z2pkMSC3WUcQ6vD41MPNV8aTnnbg
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILr9TuFw9DYkBBYFjfFdNbTAeMtW4hwVpvNWQ0Xq9a2x",
+            mode: Mode::Hibernate,
+            command: Remote::PowerShell(TOTORO_HIBERNATE),
+        }),
         hint: "Is its Ethernet cable plugged in? Wi-Fi can't receive a magic packet.",
     },
     Preset {
@@ -81,13 +151,17 @@ pub const PRESETS: &[Preset] = &[
         sleep: Some(Sleep {
             host: "jiji.home.arpa",
             user: "deck",
+            port: 22,
             // SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQYWFwDjbnou8+M8SDUkyW/2yWAhqoaXZwNP2xqwX/4",
+            mode: Mode::Sleep,
             // -ifrunning alone can silently do nothing; a stale FIFO alone isn't a client either.
-            command: "pgrep -u deck -x steam >/dev/null && [ -p \"$HOME/.steam/steam.pipe\" ] || \
-                      { echo 'Steam is not running or ready for deck' >&2; exit 1; }; \
-                      exec systemd-run --user --collect --wait --quiet --service-type=exec \
-                      /usr/lib/steam/steam -ifrunning steam://shortpowerpress",
+            command: Remote::Shell(
+                "pgrep -u deck -x steam >/dev/null && [ -p \"$HOME/.steam/steam.pipe\" ] || \
+                 { echo 'Steam is not running or ready for deck' >&2; exit 1; }; \
+                 exec systemd-run --user --collect --wait --quiet --service-type=exec \
+                 /usr/lib/steam/steam -ifrunning steam://shortpowerpress",
+            ),
         }),
         hint: "Is Jiji asleep and connected to Wi-Fi? Wake from shutdown hasn't been verified.",
     },
@@ -161,18 +235,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sleep_presets_check_ssh() {
-        for p in PRESETS.iter().filter(|p| p.sleep.is_some()) {
-            assert_eq!(p.check.1, "SSH", "{}", p.name);
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn jiji_dispatches_only_to_an_existing_steam_session() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
+        let Remote::Shell(command) = find("jiji").unwrap().sleep.as_ref().unwrap().command else {
+            panic!("jiji runs a shell command");
+        };
         let home = tempfile::tempdir().unwrap();
         let pipe = home.path().join(".steam/steam.pipe");
         fs::create_dir(pipe.parent().unwrap()).unwrap();
@@ -192,7 +262,7 @@ mod tests {
         }
         let run = |running: &str, service_exit: &str| {
             Command::new("/bin/sh")
-                .args(["-c", find("jiji").unwrap().sleep.as_ref().unwrap().command])
+                .args(["-c", command])
                 .env_clear()
                 .env("HOME", home.path())
                 .env("PATH", home.path()) // Only the two stubs; no sudo, Steam or systemd.

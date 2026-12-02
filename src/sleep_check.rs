@@ -5,21 +5,36 @@ use std::time::{Duration, Instant};
 
 use crate::net::probe;
 
-const WINDOW: Duration = Duration::from_secs(15);
 const OFFLINE: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Establish a baseline before asking for sleep; never re-resolve during observation.
-pub fn reachable_endpoint(host: &str, port: u16) -> io::Result<SocketAddr> {
-    let mut last_error = io::Error::other("no addresses found");
-    for addr in (host, port).to_socket_addrs()? {
+pub fn reachable_endpoint(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let unresolved = || format!("can't resolve {host}");
+    let mut last_error = unresolved();
+    for addr in (host, port).to_socket_addrs().map_err(|_| unresolved())? {
         match probe(addr, Duration::from_secs(1)) {
             Ok(()) => return Ok(addr),
-            Err(err) => last_error = err,
+            Err(err) => last_error = format!("couldn't connect to {host}:{port} ({})", brief(&err)),
         }
     }
     Err(last_error)
+}
+
+/// The OS's wording without the error number, or a short name for the usual cases.
+fn brief(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "timed out".into(),
+        io::ErrorKind::ConnectionRefused => "connection refused".into(),
+        _ => {
+            let text = err.to_string();
+            match text.rfind(" (os error ") {
+                Some(i) => text[..i].trim_end_matches('.').to_string(),
+                None => text,
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -29,9 +44,10 @@ pub enum Observation {
     BriefLoss,
 }
 
-pub fn observe(addr: SocketAddr) -> Observation {
+pub fn observe(addr: SocketAddr, window: Duration) -> Observation {
     let start = Instant::now();
     poll(
+        window,
         || start.elapsed(),
         |budget| probe(addr, budget).is_ok(),
         thread::sleep,
@@ -39,6 +55,7 @@ pub fn observe(addr: SocketAddr) -> Observation {
 }
 
 fn poll(
+    window: Duration,
     elapsed: impl Fn() -> Duration,
     mut reachable: impl FnMut(Duration) -> bool,
     mut pause: impl FnMut(Duration),
@@ -47,7 +64,7 @@ fn poll(
     let mut last_sample = Duration::ZERO;
     loop {
         let before = elapsed();
-        let remaining = WINDOW.saturating_sub(before);
+        let remaining = window.saturating_sub(before);
         if remaining.is_zero() {
             break;
         }
@@ -62,14 +79,14 @@ fn poll(
             down_since = None;
         } else {
             let first = *down_since.get_or_insert(now);
-            if now <= WINDOW && now - first >= OFFLINE {
+            if now <= window && now - first >= OFFLINE {
                 return Observation::SustainedLoss;
             }
         }
         pause(
             INTERVAL
                 .saturating_sub(now - before)
-                .min(WINDOW.saturating_sub(now)),
+                .min(window.saturating_sub(now)),
         );
     }
 
@@ -85,12 +102,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    const WINDOW: Duration = Duration::from_secs(15);
+
     fn trace(up: impl Fn(u64) -> bool) -> (Observation, Duration) {
+        trace_in(WINDOW, up)
+    }
+
+    fn trace_in(window: Duration, up: impl Fn(u64) -> bool) -> (Observation, Duration) {
         let now = Cell::new(Duration::ZERO);
         let result = poll(
+            window,
             || now.get(),
             |budget| {
-                assert!(budget > Duration::ZERO && budget <= WINDOW - now.get());
+                assert!(budget > Duration::ZERO && budget <= window - now.get());
                 let answers = up(now.get().as_secs());
                 if !answers {
                     now.set(now.get() + budget);
@@ -123,9 +147,23 @@ mod tests {
     }
 
     #[test]
+    fn hibernation_waits_longer_for_late_loss() {
+        let window = crate::presets::Mode::Hibernate.window();
+        assert_eq!(
+            trace_in(window, |s| s < 14),
+            (Observation::SustainedLoss, Duration::from_millis(19500))
+        );
+        assert_eq!(
+            trace_in(window, |s| s < 26),
+            (Observation::BriefLoss, window)
+        );
+    }
+
+    #[test]
     fn a_gap_in_sampling_does_not_count_as_time_offline() {
         let now = Cell::new(Duration::ZERO);
         let result = poll(
+            WINDOW,
             || now.get(),
             |_| false,
             |pause| {
