@@ -43,16 +43,6 @@ impl From<CaptureError> for UptimeError {
     }
 }
 
-pub fn remote(program: &str, alias: &str, ssh: &Ssh) -> Result<Duration, UptimeError> {
-    remote_with(
-        &SshConfig::default().with_program(program),
-        alias,
-        ssh,
-        None,
-        TIMEOUT,
-    )
-}
-
 /// Reads the uptime over SSH, connecting to `endpoint` if given.
 pub fn remote_with(
     config: &SshConfig,
@@ -64,10 +54,6 @@ pub fn remote_with(
     parse(&ssh::capture(
         config, alias, ssh, ssh.uptime, endpoint, timeout,
     )?)
-}
-
-pub fn local(command: Remote) -> Result<Duration, UptimeError> {
-    local_within(command, TIMEOUT)
 }
 
 pub fn local_within(command: Remote, timeout: Duration) -> Result<Duration, UptimeError> {

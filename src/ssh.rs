@@ -15,10 +15,11 @@ use crate::presets::{Remote, Ssh};
 
 /// How to run the OpenSSH client.
 ///
-/// The defaults match the `wake` command line tool: the `ssh` on `PATH`, the
-/// user's usual SSH config and keys, and a temporary known_hosts file that
-/// trusts only the host key pinned in wake. A service account can point at
-/// its own key, config, known_hosts file or scratch directory instead.
+/// By default: the `ssh` on `PATH`, the user's usual SSH config and keys, a
+/// temporary known_hosts file that trusts only the host key pinned in wake,
+/// no prompts, and the LAN address when a host name doesn't resolve. A service
+/// account can point at its own key, config, known_hosts file or scratch
+/// directory instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshConfig {
     /// The ssh program; `ssh` by default.
@@ -35,6 +36,13 @@ pub struct SshConfig {
     /// Where to write the temporary pinned known_hosts file; the system's
     /// temporary directory by default.
     pub temp_dir: Option<PathBuf>,
+    /// Never prompt for a passphrase or password (`BatchMode=yes`); on by
+    /// default. Reading uptime never prompts either way.
+    pub batch_mode: bool,
+    /// Connect to the machine's LAN address, still checking its pinned host
+    /// key, when its SSH host name (`*.home.arpa`) doesn't resolve; on by
+    /// default.
+    pub lan_fallback: bool,
 }
 
 impl Default for SshConfig {
@@ -45,6 +53,8 @@ impl Default for SshConfig {
             config_file: None,
             known_hosts_file: None,
             temp_dir: None,
+            batch_mode: true,
+            lan_fallback: true,
         }
     }
 }
@@ -78,6 +88,26 @@ impl SshConfig {
     pub fn with_temp_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.temp_dir = Some(path.into());
         self
+    }
+
+    /// Whether ssh may prompt; see [`SshConfig::batch_mode`].
+    pub fn with_batch_mode(mut self, batch_mode: bool) -> Self {
+        self.batch_mode = batch_mode;
+        self
+    }
+
+    /// See [`SshConfig::lan_fallback`].
+    pub fn with_lan_fallback(mut self, lan_fallback: bool) -> Self {
+        self.lan_fallback = lan_fallback;
+        self
+    }
+
+    /// Where to connect instead of the host name: the LAN address when
+    /// `lan_fallback` is on and the name doesn't resolve.
+    pub(crate) fn endpoint(&self, ssh: &Ssh, ip: Ipv4Addr) -> Option<SocketAddr> {
+        self.lan_fallback
+            .then(|| fallback_endpoint(ssh, ip))
+            .flatten()
     }
 
     fn known_hosts(&self, alias: &str, host_key: &str) -> io::Result<KnownHosts> {
@@ -195,14 +225,13 @@ fn spawn_error(e: io::Error) -> String {
 }
 
 /// Runs the preset command without a remote terminal or stdin, capturing ssh's
-/// output so only a brief reason is shown. `batch` forbids passphrase prompts.
+/// output so only a brief reason is shown.
 pub fn run(
     config: &SshConfig,
     alias: &str,
     ssh: &Ssh,
     command: Remote,
     endpoint: Option<SocketAddr>,
-    batch: bool,
 ) -> Outcome {
     let known_hosts = match config.known_hosts(alias, ssh.host_key) {
         Ok(known_hosts) => known_hosts,
@@ -211,7 +240,7 @@ pub fn run(
         }
     };
     let mut args = args(alias, ssh, command, &known_hosts, endpoint, config);
-    if batch {
+    if config.batch_mode {
         args.splice(..0, ["-o".to_string(), "BatchMode=yes".into()]);
     }
     match Command::new(&config.program).args(args).output() {

@@ -1,19 +1,22 @@
 mod update;
 
-use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 use console::{style, Emoji, StyledObject};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use wake::presets::{self, format_mac, Preset, Sleep, Ssh, PRESETS};
-use wake::uptime::{self, UptimeError};
-use wake::{format_secs as secs, net, SshConfig};
+use wake::{
+    format_mac, format_secs as secs, format_uptime, Ipmi, IpmiOutcome, Machine, Readiness,
+    SleepEvent, SleepMode, SleepOptions, SshConfig, Status, StatusEvent, StatusOptions,
+    UptimeError, WakeError, WakeEvent, WakeOptions, WakeTarget,
+};
 
 const DEFAULT_WAIT_SECS: &str = "240";
 const PRECHECK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -83,11 +86,11 @@ struct Cli {
     sleep: bool,
 
     /// Broadcast address for the magic packet
-    #[arg(long, value_name = "IPV4", default_value_t = presets::LAN_BROADCAST)]
+    #[arg(long, value_name = "IPV4", default_value_t = wake::LAN_BROADCAST)]
     broadcast: Ipv4Addr,
 
     /// UDP port for the magic packet
-    #[arg(long, default_value_t = presets::WOL_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, default_value_t = wake::WOL_PORT, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
 
     /// Print only errors
@@ -116,36 +119,14 @@ fn parse_secs(value: &str) -> Result<Duration, String> {
     }
 }
 
-struct Target {
-    name: String,
-    macs: Vec<[u8; 6]>,
-    check: Option<(SocketAddrV4, &'static str)>,
-    bmc: Option<Ipv4Addr>,
-    ssh: Option<&'static Ssh>,
-    hint: Option<&'static str>,
-}
-
-impl Target {
-    fn from_preset(p: &'static Preset) -> Self {
-        Target {
-            name: p.name.into(),
-            macs: p.macs.to_vec(),
-            check: Some((SocketAddrV4::new(p.ip, p.check.0), p.check.1)),
-            bmc: p.bmc,
-            ssh: p.ssh.as_ref(),
-            hint: Some(p.hint),
-        }
-    }
-}
-
 /// Returns the targets to wake and the names skipped as this machine.
 fn resolve(
     args: &[String],
-    local: &std::collections::HashSet<[u8; 6]>,
-) -> Result<(Vec<Target>, Vec<String>), String> {
-    let mut targets: Vec<Target> = Vec::new();
+    local: &HashSet<[u8; 6]>,
+) -> Result<(Vec<WakeTarget>, Vec<String>), String> {
+    let mut targets: Vec<WakeTarget> = Vec::new();
     let mut skipped = Vec::new();
-    let mut add = |t: Target, skipped: &mut Vec<String>| {
+    let mut add = |t: WakeTarget, skipped: &mut Vec<String>| {
         if targets.iter().any(|o| o.name == t.name) || skipped.contains(&t.name) {
             return;
         }
@@ -157,45 +138,26 @@ fn resolve(
     };
     for arg in args {
         if arg.eq_ignore_ascii_case("all") {
-            PRESETS
-                .iter()
-                .for_each(|p| add(Target::from_preset(p), &mut skipped));
-        } else if let Some(p) = presets::find(arg) {
-            add(Target::from_preset(p), &mut skipped);
+            wake::machines().for_each(|m| add(m.into(), &mut skipped));
+        } else if let Some(m) = wake::find(arg) {
+            add(m.into(), &mut skipped);
         } else {
-            let mac = presets::parse_mac(arg).map_err(|e| {
-                let names: Vec<_> = PRESETS.iter().map(|p| p.name).collect();
+            let mac = wake::parse_mac(arg).map_err(|e| {
+                let names: Vec<_> = wake::machines().map(|m| m.id()).collect();
                 format!("{e}\n  presets: {}, all", names.join(", "))
             })?;
-            let preset = PRESETS.iter().find(|p| p.macs.contains(&mac));
-            match preset {
-                Some(p) => add(Target::from_preset(p), &mut skipped),
-                None => add(
-                    Target {
-                        name: format_mac(&mac),
-                        macs: vec![mac],
-                        check: None,
-                        bmc: None,
-                        ssh: None,
-                        hint: None,
-                    },
-                    &mut skipped,
-                ),
-            }
+            add(WakeTarget::mac(mac), &mut skipped);
         }
     }
     Ok((targets, skipped))
 }
 
-type SleepTarget = (&'static Preset, &'static Ssh, &'static Sleep);
-
 /// Like `resolve`, for `--sleep`: every target must be a preset that supports
 /// it. The machine running `wake` isn't skipped; see `sleep_order`.
-fn resolve_sleep(args: &[String]) -> Result<Vec<SleepTarget>, String> {
-    let supported: Vec<_> = PRESETS
-        .iter()
-        .filter(|p| p.ssh.is_some() && p.sleep.is_some())
-        .map(|p| p.name)
+fn resolve_sleep(args: &[String]) -> Result<Vec<Machine>, String> {
+    let supported: Vec<_> = wake::machines()
+        .filter(Machine::can_sleep)
+        .map(|m| m.id())
         .collect();
     let supported = supported.join(", ");
     if args.iter().any(|a| a.eq_ignore_ascii_case("all")) {
@@ -203,20 +165,26 @@ fn resolve_sleep(args: &[String]) -> Result<Vec<SleepTarget>, String> {
             "--sleep needs machine names, not `all` (it works with: {supported})"
         ));
     }
-    let (resolved, _) = resolve(args, &std::collections::HashSet::new())?;
+    let (resolved, _) = resolve(args, &HashSet::new())?;
     resolved
         .into_iter()
         .map(|t| {
-            presets::find(&t.name)
-                .and_then(|p| Some((p, p.ssh.as_ref()?, p.sleep.as_ref()?)))
-                .ok_or_else(|| {
-                    format!(
-                        "`{}` can't be put to sleep by wake (--sleep works with: {supported})",
-                        t.name
-                    )
-                })
+            t.machine.filter(Machine::can_sleep).ok_or_else(|| {
+                format!(
+                    "`{}` can't be put to sleep by wake (--sleep works with: {supported})",
+                    t.name
+                )
+            })
         })
         .collect()
+}
+
+/// SSH as the tool uses it: it may prompt for a key's passphrase, and it
+/// connects by name only, so it works over Tailscale.
+fn cli_ssh() -> SshConfig {
+    SshConfig::default()
+        .with_batch_mode(false)
+        .with_lan_fallback(false)
 }
 
 /// Spinners on stderr, permanent result lines that survive them.
@@ -279,20 +247,29 @@ impl Ui {
 /// The formatted uptime, or details saying why it's missing (` · no uptime: …`).
 fn uptime_parts(read: Option<Result<Duration, UptimeError>>) -> (Option<String>, String) {
     match read {
-        Some(Ok(d)) => (Some(uptime::format(d)), String::new()),
+        Some(Ok(d)) => (Some(format_uptime(d)), String::new()),
         Some(Err(e)) => (None, format!(" · no uptime: {e}")),
         None => (None, String::new()),
     }
 }
 
+fn clear(pb: &mut Option<ProgressBar>) {
+    if let Some(pb) = pb.take() {
+        pb.finish_and_clear();
+    }
+}
+
 fn wake(cli: &Cli) -> Result<bool, String> {
-    let (mut targets, skipped) = resolve(&cli.targets, &net::local_macs())?;
+    let (mut targets, skipped) = resolve(&cli.targets, &wake::local_macs())?;
     if let Some(check) = cli.check {
         if targets.len() + skipped.len() != 1 {
             return Err("--check needs exactly one target".into());
         }
         if let Some(t) = targets.first_mut() {
-            t.check = Some((check, "port"));
+            t.readiness = Some(Readiness {
+                addr: check,
+                service: "port",
+            });
         }
     }
     let width = targets
@@ -322,21 +299,65 @@ fn wake(cli: &Cli) -> Result<bool, String> {
     Ok(results.into_iter().all(|ok| ok))
 }
 
-fn wake_one(cli: &Cli, ui: &Ui, t: &Target) -> bool {
+fn wake_one(cli: &Cli, ui: &Ui, t: &WakeTarget) -> bool {
     let name = t.name.as_str();
-    if let (Some((addr, service)), false) = (t.check, cli.force) {
-        let pb = ui.spinner(name, format!("checking {service} on {addr}"));
-        let up = net::probe(addr, PRECHECK_TIMEOUT).is_ok();
-        let read = match t.ssh {
-            Some(ssh) if up && !ui.quiet => {
+    let options = WakeOptions {
+        broadcast: cli.broadcast,
+        port: cli.port,
+        force: cli.force,
+        precheck_timeout: PRECHECK_TIMEOUT,
+        ipmi: Ipmi::FromEnv,
+        wait: (!cli.no_wait).then_some(cli.wait),
+        uptime: !ui.quiet,
+        ssh: cli_ssh(),
+    };
+    let waits = t.readiness.is_some() && !cli.no_wait;
+    let mut pb = None;
+    let result = wake::wake_with(t, &options, |event| match event {
+        WakeEvent::Checking(r) => {
+            pb = Some(ui.spinner(name, format!("checking {} on {}", r.service, r.addr)));
+        }
+        WakeEvent::ReadingUptime(ssh) => {
+            if let Some(pb) = &pb {
                 pb.set_message(format!("reading uptime · SSH {}@{}", ssh.user, ssh.host));
-                Some(uptime::remote("ssh", name, ssh))
             }
-            _ => None,
-        };
-        pb.finish_and_clear();
-        if up {
-            let (up_for, why) = uptime_parts(read);
+        }
+        WakeEvent::Sent { dest } => {
+            clear(&mut pb);
+            let macs = t.macs.iter().map(format_mac).collect::<Vec<_>>().join(", ");
+            let glyph = if waits {
+                style(SENT).cyan()
+            } else {
+                style(OK).green()
+            };
+            ui.line(
+                glyph,
+                name,
+                format!(
+                    "magic packet sent {}",
+                    style(format!("· {macs} → {dest}")).dim()
+                ),
+            );
+        }
+        WakeEvent::RequestingIpmi { bmc } => {
+            pb = Some(ui.spinner(name, format!("asking BMC {bmc} to power on")));
+        }
+        WakeEvent::Ipmi(outcome) => {
+            clear(&mut pb);
+            if let Some(bmc) = t.bmc {
+                ipmi_line(ui, name, bmc, &outcome);
+            }
+        }
+        WakeEvent::Waiting(r) => {
+            pb = Some(ui.spinner(name, format!("waiting for {} on {}", r.service, r.addr)));
+        }
+        _ => {}
+    });
+    clear(&mut pb);
+    let service = t.readiness.map_or("", |r| r.service);
+    match result {
+        Ok(report) if report.already_awake => {
+            let (up_for, why) = uptime_parts(report.uptime);
             ui.line(
                 style(UP).green(),
                 name,
@@ -346,138 +367,74 @@ fn wake_one(cli: &Cli, ui: &Ui, t: &Target) -> bool {
                     style(format!("· {service} answered{why}")).dim()
                 ),
             );
-            return true;
-        }
-    }
-
-    let dest = SocketAddrV4::new(cli.broadcast, cli.port);
-    for mac in &t.macs {
-        if let Err(e) = net::send_magic_packet(mac, dest) {
-            ui.error(
-                style(FAIL).red(),
-                name,
-                style(format!("couldn't send to {dest}: {e}")).red(),
-            );
-            return false;
-        }
-    }
-    let macs = t.macs.iter().map(format_mac).collect::<Vec<_>>().join(", ");
-    let wait_for = t.check.filter(|_| !cli.no_wait);
-    let glyph = if wait_for.is_some() {
-        style(SENT).cyan()
-    } else {
-        style(OK).green()
-    };
-    ui.line(
-        glyph,
-        name,
-        format!(
-            "magic packet sent {}",
-            style(format!("· {macs} → {dest}")).dim()
-        ),
-    );
-
-    if let Some(bmc) = t.bmc {
-        ipmi_power_on(ui, name, bmc);
-    }
-
-    let Some((addr, service)) = wait_for else {
-        return true;
-    };
-    let pb = ui.spinner(name, format!("waiting for {service} on {addr}"));
-    let result = net::wait_until_up(addr, cli.wait, || {
-        for mac in &t.macs {
-            // The initial burst succeeded; retries are best-effort for each MAC.
-            let _ = net::send_magic_packet(mac, dest);
-        }
-    });
-    pb.finish_and_clear();
-    match result {
-        Ok(after) => {
-            ui.line(
-                style(OK).green(),
-                name,
-                format!(
-                    "awake after {} {}",
-                    secs(after),
-                    style(format!("· {service} answered")).dim()
-                ),
-            );
             true
         }
-        Err(last) => {
+        Ok(report) => {
+            if let Some(after) = report.awake_after {
+                ui.line(
+                    style(OK).green(),
+                    name,
+                    format!(
+                        "awake after {} {}",
+                        secs(after),
+                        style(format!("· {service} answered")).dim()
+                    ),
+                );
+            }
+            true
+        }
+        Err(WakeError::NoAnswer {
+            readiness,
+            waited,
+            last_error,
+            ..
+        }) => {
             ui.error(
                 style(FAIL).red(),
                 name,
                 format!(
                     "{} {}",
                     style(format!(
-                        "no answer from {service} on {addr} within {}",
-                        secs(cli.wait)
+                        "no answer from {} on {} within {}",
+                        readiness.service,
+                        readiness.addr,
+                        secs(waited)
                     ))
                     .red(),
-                    style(format!("({last})")).dim()
+                    style(format!("({last_error})")).dim()
                 ),
             );
-            if let Some(hint) = t.hint {
-                ui.error(style(WARN).yellow(), "", style(hint).yellow());
+            if let Some(m) = t.machine {
+                ui.error(style(WARN).yellow(), "", style(m.hint()).yellow());
             }
+            false
+        }
+        Err(e) => {
+            ui.error(style(FAIL).red(), name, style(e.to_string()).red());
             false
         }
     }
 }
 
-/// Optional: asks the BMC to power the machine on, when credentials are set.
-fn ipmi_power_on(ui: &Ui, name: &str, bmc: Ipv4Addr) {
-    let Ok(user) = std::env::var("WAKE_IPMI_USER") else {
-        return;
-    };
-    if std::env::var_os("IPMI_PASSWORD").is_none() {
-        ui.line(
+fn ipmi_line(ui: &Ui, name: &str, bmc: Ipv4Addr, outcome: &IpmiOutcome) {
+    match outcome {
+        IpmiOutcome::NotAttempted | IpmiOutcome::NotConfigured => {}
+        IpmiOutcome::MissingPassword => ui.line(
             style(WARN).yellow(),
             name,
             style("WAKE_IPMI_USER is set but IPMI_PASSWORD isn't; skipping IPMI").yellow(),
-        );
-        return;
-    }
-    let pb = ui.spinner(name, format!("asking BMC {bmc} to power on"));
-    // -E reads the password from IPMI_PASSWORD, keeping it off the command line.
-    let out = Command::new("ipmitool")
-        .args([
-            "-I",
-            "lanplus",
-            "-H",
-            &bmc.to_string(),
-            "-U",
-            &user,
-            "-E",
-            "chassis",
-            "power",
-            "on",
-        ])
-        .output();
-    pb.finish_and_clear();
-    match out {
-        Ok(o) if o.status.success() => ui.line(
+        ),
+        IpmiOutcome::Requested => ui.line(
             style(OK).green(),
             name,
             format!("BMC power-on requested {}", style(format!("· {bmc}")).dim()),
         ),
-        Ok(o) => ui.error(
-            style(FAIL).red(),
-            name,
-            style(format!(
-                "ipmitool: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ))
-            .red(),
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ui.line(
+        IpmiOutcome::NotInstalled => ui.line(
             style(WARN).yellow(),
             name,
             style("ipmitool isn't installed; skipped BMC power-on").yellow(),
         ),
-        Err(e) => ui.error(
+        IpmiOutcome::Failed(e) => ui.error(
             style(FAIL).red(),
             name,
             style(format!("ipmitool: {e}")).red(),
@@ -486,122 +443,113 @@ fn ipmi_power_on(ui: &Ui, name: &str, bmc: Ipv4Addr) {
 }
 
 fn sleep(cli: &Cli) -> Result<bool, String> {
-    let targets = sleep_order(resolve_sleep(&cli.targets)?, &net::local_macs());
-    let width = targets
-        .iter()
-        .map(|((p, _, _), _)| p.name.len())
-        .max()
-        .unwrap_or(0);
+    let targets = sleep_order(resolve_sleep(&cli.targets)?, &wake::local_macs());
+    let width = targets.iter().map(|m| m.id().len()).max().unwrap_or(0);
     let ui = Ui::new(cli.quiet, width);
+    let ssh = cli_ssh();
     let mut ok = true;
-    for ((p, ssh, s), me) in targets {
-        ok &= sleep_one(&ui, "ssh", p.name, ssh, s, cli.no_wait, me);
+    for machine in targets {
+        ok &= sleep_one(&ui, &ssh, machine, cli.no_wait);
     }
     Ok(ok)
 }
 
-/// Flags the machine running `wake` and moves it last, so it doesn't sleep
-/// before the others' requests and checks are done.
-fn sleep_order(
-    targets: Vec<SleepTarget>,
-    local: &std::collections::HashSet<[u8; 6]>,
-) -> Vec<(SleepTarget, bool)> {
-    let mut targets: Vec<_> = targets
-        .into_iter()
-        .map(|t| (t, t.0.macs.iter().any(|m| local.contains(m))))
-        .collect();
-    targets.sort_by_key(|(_, me)| *me);
+/// Moves the machine running `wake` last, so it doesn't sleep before the
+/// others' requests and checks are done.
+fn sleep_order(mut targets: Vec<Machine>, local: &HashSet<[u8; 6]>) -> Vec<Machine> {
+    targets.sort_by_key(|m| m.macs().iter().any(|mac| local.contains(mac)));
     targets
 }
 
-/// A machine can't watch itself go offline, so `this_machine` skips the checks.
-fn sleep_one(
-    ui: &Ui,
-    program: &str,
-    name: &str,
-    ssh: &Ssh,
-    sleep: &Sleep,
-    no_wait: bool,
-    this_machine: bool,
-) -> bool {
-    ui.line(
-        style(SENT).cyan(),
-        name,
-        format!(
-            "asking it to {} {}",
-            sleep.mode.verb(),
-            style(format!(
-                "· ssh {}@{}{}",
-                ssh.user,
-                ssh.host,
-                if this_machine { " · this machine" } else { "" }
-            ))
-            .dim()
+fn sleep_one(ui: &Ui, ssh: &SshConfig, machine: Machine, no_wait: bool) -> bool {
+    let name = machine.id();
+    let options = SleepOptions {
+        verify: !no_wait,
+        ssh: ssh.clone(),
+    };
+    let mut pb = None;
+    let result = wake::sleep_with(machine, &options, |event| match event {
+        SleepEvent::Requesting {
+            ssh,
+            mode,
+            this_machine,
+        } => ui.line(
+            style(SENT).cyan(),
+            name,
+            format!(
+                "asking it to {} {}",
+                mode.verb(),
+                style(format!(
+                    "· ssh {}@{}{}",
+                    ssh.user,
+                    ssh.host,
+                    if this_machine { " · this machine" } else { "" }
+                ))
+                .dim()
+            ),
         ),
-    );
-    match request_sleep(ui, program, name, ssh, sleep, no_wait || this_machine) {
-        Ok(msg) => {
+        SleepEvent::Verifying { addr, mode } => {
+            pb = Some(ui.spinner(
+                name,
+                format!("checking for {} · SSH on {addr}", mode.noun()),
+            ));
+        }
+        _ => {}
+    });
+    clear(&mut pb);
+    match result {
+        Ok(report) => {
+            let msg = if report.confirmed {
+                format!(
+                    "SSH stayed unreachable for 5s · consistent with {}",
+                    report.mode.noun()
+                )
+            } else {
+                format!("{} request accepted", report.mode.verb())
+            };
             ui.line(style(OK).green(), name, msg);
             true
         }
-        Err(msg) => {
-            ui.error(style(FAIL).red(), name, style(msg).red());
+        Err(e) => {
+            ui.error(style(FAIL).red(), name, style(e.to_string()).red());
             false
         }
     }
 }
 
-fn request_sleep(
-    ui: &Ui,
-    program: &str,
-    name: &str,
-    ssh: &Ssh,
-    sleep: &Sleep,
-    no_wait: bool,
-) -> Result<String, String> {
-    let config = SshConfig::default().with_program(program);
-    let endpoint = wake::dispatch_sleep(&config, name, ssh, sleep, !no_wait, false, None)
-        .map_err(|e| e.to_string())?;
-    let Some(addr) = endpoint else {
-        return Ok(format!("{} request accepted", sleep.mode.verb()));
-    };
-    let noun = sleep.mode.noun();
-    let pb = ui.spinner(name, format!("checking for {noun} · SSH on {addr}"));
-    let confirmed = wake::confirm_sleep(addr, sleep.mode);
-    pb.finish_and_clear();
-    confirmed
-        .map(|()| format!("SSH stayed unreachable for 5s · consistent with {noun}"))
-        .map_err(|e| e.to_string())
-}
-
 fn list() {
-    let local = net::local_macs();
+    let local = wake::local_macs();
     println!("{}", style("Machines").green().bold());
-    for p in PRESETS {
-        let me = p.macs.iter().any(|m| local.contains(m));
+    for m in wake::machines() {
+        let me = m.macs().iter().any(|mac| local.contains(mac));
         println!(
             "  {} {}{}",
-            style(format!("{:<9}", p.name)).cyan().bold(),
-            p.description,
+            style(format!("{:<9}", m.id())).cyan().bold(),
+            m.description(),
             if me {
                 style(" (this machine)").magenta().to_string()
             } else {
                 String::new()
             }
         );
-        let macs = p.macs.iter().map(format_mac).collect::<Vec<_>>().join(", ");
+        let macs = m
+            .macs()
+            .iter()
+            .map(format_mac)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let readiness = m.readiness();
         println!(
             "  {:9} {}",
             "",
             style(format!(
-                "{macs} · {} {}:{} · also {}{}",
-                p.check.1,
-                p.ip,
-                p.check.0,
-                p.aliases.join(", "),
-                match p.sleep.as_ref().map(|s| s.mode) {
-                    Some(presets::Mode::Sleep) => " · --sleep",
-                    Some(presets::Mode::Hibernate) => " · --sleep (hibernate)",
+                "{macs} · {} {} · also {}{}",
+                readiness.service,
+                readiness.addr,
+                m.aliases().join(", "),
+                match m.sleep_mode() {
+                    Some(SleepMode::Sleep) => " · --sleep",
+                    Some(SleepMode::Hibernate) => " · --sleep (hibernate)",
                     None => "",
                 }
             ))
@@ -616,79 +564,63 @@ fn list() {
     );
 }
 
-/// One `wake status` line, printed once every machine has been checked.
-struct Row {
-    name: &'static str,
-    /// How long the check took to answer, or `None` if the machine is down.
-    latency: Option<Duration>,
-    uptime: Option<Duration>,
-    msg: String,
-}
-
-/// Longest uptime first, then machines that are up without one; the quicker
-/// answer breaks ties. Down machines stay in preset order at the end.
-fn sort_status(rows: &mut [Row]) {
-    rows.sort_by_key(|r| (r.latency.is_none(), Reverse(r.uptime), r.latency));
-}
-
 fn status(quiet: bool) -> bool {
-    let local = net::local_macs();
-    let width = PRESETS.iter().map(|p| p.name.len()).max().unwrap_or(0);
+    let width = wake::machines().map(|m| m.id().len()).max().unwrap_or(0);
     let ui = Ui::new(quiet, width);
-    let mut rows: Vec<Row> = thread::scope(|s| {
-        let handles: Vec<_> = PRESETS
-            .iter()
-            .map(|p| {
-                let (ui, me) = (&ui, p.macs.iter().any(|m| local.contains(m)));
-                s.spawn(move || status_row(ui, p, me))
-            })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    let options = StatusOptions {
+        uptime: !quiet,
+        ssh: cli_ssh(),
+        ..StatusOptions::default()
+    };
+    let spinners: Mutex<HashMap<&str, ProgressBar>> = Mutex::default();
+    let statuses = wake::status_all_with(&options, |m, event| {
+        let mut spinners = spinners.lock().unwrap();
+        match event {
+            StatusEvent::Checking(r) => {
+                let pb = ui.spinner(m.id(), format!("checking {} on {}", r.service, r.addr));
+                spinners.insert(m.id(), pb);
+            }
+            StatusEvent::ReadingUptime(via) => {
+                let msg = match via {
+                    Some(ssh) => format!("reading uptime · SSH {}@{}", ssh.user, ssh.host),
+                    None => "reading uptime".into(),
+                };
+                spinners
+                    .entry(m.id())
+                    .or_insert_with(|| ui.spinner(m.id(), String::new()))
+                    .set_message(msg);
+            }
+            StatusEvent::Checked(_) => {
+                if let Some(pb) = spinners.remove(m.id()) {
+                    pb.finish_and_clear();
+                }
+            }
+            _ => {}
+        }
     });
-    sort_status(&mut rows);
-    for row in &rows {
-        let glyph = if row.latency.is_some() {
+    for s in &statuses {
+        let glyph = if s.awake() {
             style(UP).green()
         } else {
             style(DOWN).dim()
         };
-        ui.line(glyph, row.name, &row.msg);
+        ui.line(glyph, s.machine.id(), status_message(s));
     }
-    rows.len() == PRESETS.len() && rows.iter().all(|r| r.latency.is_some())
+    statuses.len() == wake::machines().len() && statuses.iter().all(Status::awake)
 }
 
-fn status_row(ui: &Ui, p: &'static Preset, this_machine: bool) -> Row {
-    let (addr, service) = (SocketAddrV4::new(p.ip, p.check.0), p.check.1);
-    let pb = ui.spinner(p.name, format!("checking {service} on {addr}"));
-    let latency = if this_machine {
-        Some(Duration::ZERO)
-    } else {
-        let start = Instant::now();
-        net::probe(addr, Duration::from_secs(2))
-            .ok()
-            .map(|()| start.elapsed())
-    };
-    let read = match &p.ssh {
-        Some(ssh) if latency.is_some() && !ui.quiet => Some(if this_machine {
-            pb.set_message("reading uptime");
-            uptime::local(ssh.uptime)
-        } else {
-            pb.set_message(format!("reading uptime · SSH {}@{}", ssh.user, ssh.host));
-            uptime::remote("ssh", p.name, ssh)
-        }),
-        _ => None,
-    };
-    pb.finish_and_clear();
-    let uptime = read.as_ref().and_then(|r| r.as_ref().ok()).copied();
-    let (up_for, why) = uptime_parts(read);
+/// One `wake status` line, after the machine's name.
+fn status_message(s: &Status) -> String {
+    let Readiness { addr, service } = s.machine.readiness();
+    let (up_for, why) = uptime_parts(s.uptime.clone());
     let up = style(up_for.map_or("up".into(), |u| format!("up {u}"))).green();
-    let msg = match latency {
+    match s.latency {
         None => format!(
             "{} {}",
             style("down").dim(),
             style(format!("· no {service} on {addr}")).dim()
         ),
-        Some(_) if this_machine => format!(
+        Some(_) if s.this_machine => format!(
             "{up} {}{}",
             style("· this machine").magenta(),
             style(why).dim()
@@ -697,12 +629,6 @@ fn status_row(ui: &Ui, p: &'static Preset, this_machine: bool) -> Row {
             "{up} {}",
             style(format!("· {service} on {addr}{why}")).dim()
         ),
-    };
-    Row {
-        name: p.name,
-        latency,
-        uptime,
-        msg,
     }
 }
 
@@ -739,9 +665,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
-    #[cfg(unix)]
-    use wake::ssh;
 
     fn names(args: &[&str], local: &[[u8; 6]]) -> (Vec<String>, Vec<String>) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
@@ -750,11 +673,14 @@ mod tests {
         (t.into_iter().map(|t| t.name).collect(), s)
     }
 
+    fn mac_of(name: &str) -> [u8; 6] {
+        wake::find(name).unwrap().macs()[0]
+    }
+
     #[test]
     fn all_skips_this_machine_and_dedupes() {
-        let totoro = PRESETS[0].macs[0];
         assert_eq!(
-            names(&["all", "pc", "totoro", "studio"], &[totoro]),
+            names(&["all", "pc", "totoro", "studio"], &[mac_of("totoro")]),
             (
                 vec!["no-face".into(), "calcifer".into(), "jiji".into()],
                 vec!["totoro".into()]
@@ -797,8 +723,11 @@ mod tests {
         assert_eq!(target.name, "jiji");
         assert_eq!(target.macs, vec![[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]]);
         assert_eq!(
-            target.check,
-            Some((SocketAddrV4::new(Ipv4Addr::new(192, 168, 50, 9), 22), "SSH"))
+            target.readiness,
+            Some(Readiness {
+                addr: SocketAddrV4::new(Ipv4Addr::new(192, 168, 50, 9), 22),
+                service: "SSH"
+            })
         );
         assert!(target.bmc.is_none());
     }
@@ -809,10 +738,12 @@ mod tests {
             names(&["9C-6B-00-45-2B-C1"], &[]).0,
             vec!["calcifer".to_string()]
         );
+        let (targets, _) = resolve(&["021122334455".into()], &HashSet::new()).unwrap();
         assert_eq!(
-            names(&["021122334455"], &[]).0,
-            vec!["02:11:22:33:44:55".to_string()]
+            targets,
+            [WakeTarget::mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])]
         );
+        assert_eq!(targets[0].name, "02:11:22:33:44:55");
     }
 
     #[test]
@@ -827,7 +758,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(
-            targets.iter().map(|(p, _, _)| p.name).collect::<Vec<_>>(),
+            targets.iter().map(|m| m.id()).collect::<Vec<_>>(),
             ["jiji", "totoro"]
         );
         for (target, want) in [
@@ -848,252 +779,49 @@ mod tests {
     #[test]
     fn sleep_sends_this_machine_its_request_last() {
         let args = ["totoro", "jiji"].map(String::from);
-        let local = HashSet::from([PRESETS[0].macs[0]]);
+        let local = HashSet::from([mac_of("totoro")]);
         let order = sleep_order(resolve_sleep(&args).unwrap(), &local);
         assert_eq!(
-            order
-                .iter()
-                .map(|((p, _, _), me)| (p.name, *me))
-                .collect::<Vec<_>>(),
-            [("jiji", false), ("totoro", true)]
-        );
-    }
-
-    #[test]
-    fn status_puts_the_longest_uptime_first_and_down_machines_last() {
-        let row = |name, latency: Option<u64>, uptime: Option<u64>| Row {
-            name,
-            latency: latency.map(Duration::from_millis),
-            uptime: uptime.map(|h| Duration::from_secs(h * 3_600)),
-            msg: String::new(),
-        };
-        let mut rows = [
-            row("down-a", None, None),
-            row("no-uptime", Some(1), None),
-            row("this-machine", Some(0), Some(3)),
-            row("down-b", None, None),
-            row("slow-and-old", Some(40), Some(240)),
-            row("tie-slow", Some(9), Some(3)),
-            row("no-uptime-slow", Some(30), None),
-        ];
-        sort_status(&mut rows);
-        assert_eq!(
-            rows.map(|r| r.name),
-            [
-                "slow-and-old",
-                "this-machine",
-                "tie-slow",
-                "no-uptime",
-                "no-uptime-slow",
-                "down-a",
-                "down-b",
-            ]
-        );
-    }
-
-    /// An executable shell script standing in for ssh, which `ssh -V` finds.
-    #[cfg(unix)]
-    fn fake_ssh(name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path =
-            std::env::temp_dir().join(format!("wake-test-ssh-{name}-{}", std::process::id()));
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\n[ \"$1\" = -V ] && exit 0\n{body}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn no_wait_sleep_names_only_the_dispatch_outcome() {
-        let ui = Ui::new(true, 4);
-        let jiji = presets::find("jiji").unwrap();
-        let sleep = jiji.sleep.as_ref().unwrap();
-        // -W bypasses both the baseline and the observation.
-        let unreachable = Ssh {
-            host: "jiji.invalid",
-            ..*jiji.ssh.as_ref().unwrap()
-        };
-        let lost = fake_ssh("255", "echo 'ssh: connection lost' >&2; exit 255");
-        let denied = fake_ssh(
-            "denied",
-            "echo 'deck@jiji.invalid: Permission denied (publickey).' >&2; exit 255",
-        );
-        let steam = fake_ssh(
-            "steam",
-            "echo 'Steam is not running or ready for deck' >&2; exit 1",
-        );
-        let killed = fake_ssh("killed", "kill -TERM $$");
-        for (ssh, want) in [
-            ("true", Ok("sleep request accepted")),
-            ("false", Err("sleep request failed")),
-            (
-                steam.to_str().unwrap(),
-                Err("sleep request failed · Steam is not running or ready for deck"),
-            ),
-            (
-                lost.to_str().unwrap(),
-                Err("sleep request unconfirmed · connection lost"),
-            ),
-            (
-                denied.to_str().unwrap(),
-                Err("sleep request not sent · this machine's SSH key isn't authorized for deck@jiji.invalid"),
-            ),
-            (killed.to_str().unwrap(), Err("sleep request unconfirmed")),
-            (
-                "/nonexistent/ssh",
-                Err("sleep request not sent · ssh isn't installed (install an OpenSSH client)"),
-            ),
-        ] {
-            assert_eq!(
-                request_sleep(&ui, ssh, "jiji", &unreachable, sleep, true),
-                want.map(String::from).map_err(String::from),
-                "{ssh}"
-            );
-        }
-        for path in [lost, denied, steam, killed] {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verified_sleep_reports_a_missing_ssh_before_the_network() {
-        let ui = Ui::new(true, 4);
-        let jiji = presets::find("jiji").unwrap();
-        let sleep = jiji.sleep.as_ref().unwrap();
-        let unreachable = Ssh {
-            host: "jiji.invalid",
-            ..*jiji.ssh.as_ref().unwrap()
-        };
-        assert_eq!(
-            request_sleep(&ui, "/nonexistent/ssh", "jiji", &unreachable, sleep, false).unwrap_err(),
-            "sleep request not sent · ssh isn't installed (install an OpenSSH client)"
-        );
-        assert_eq!(
-            request_sleep(&ui, "true", "jiji", &unreachable, sleep, false).unwrap_err(),
-            "sleep request not sent · can't resolve jiji.invalid"
+            order.iter().map(|m| m.id()).collect::<Vec<_>>(),
+            ["jiji", "totoro"]
         );
     }
 
     #[cfg(unix)]
     #[test]
     fn sleep_connects_to_the_split_dns_name_not_the_lan_ip() {
+        use std::os::unix::fs::PermissionsExt;
+
         let ui = Ui::new(true, 4);
-        let out = std::env::temp_dir().join(format!("wake-test-ssh-args-{}", std::process::id()));
-        let record = fake_ssh(
-            "record",
-            &format!("printf '%s\\n' \"$@\" > '{}'", out.display()),
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("args");
+        let record = tmp.path().join("ssh");
+        std::fs::write(
+            &record,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = -V ] && exit 0\nprintf '%s\\n' \"$@\" > '{}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755)).unwrap();
         for (name, user) in [("jiji", "deck"), ("totoro", "Dante")] {
-            let preset = presets::find(name).unwrap();
-            let sleep = preset.sleep.as_ref().unwrap();
+            let machine = wake::find(name).unwrap();
             assert!(sleep_one(
                 &ui,
-                record.to_str().unwrap(),
-                preset.name,
-                preset.ssh.as_ref().unwrap(),
-                sleep,
-                true,
-                false,
+                &cli_ssh().with_program(&record),
+                machine,
+                true
             ));
             let args = std::fs::read_to_string(&out).unwrap();
             let args: Vec<_> = args.lines().collect();
-            let host = format!("{name}.home.arpa");
-            assert_eq!(
-                args[args.len() - 2..],
-                [host.as_str(), ssh::command_line(sleep.command).as_str()]
-            );
+            assert_eq!(args[args.len() - 2], format!("{name}.home.arpa"));
             assert!(args.windows(2).any(|w| w == ["-l", user]), "{args:?}");
             assert!(args.windows(2).any(|w| w == ["-p", "22"]), "{args:?}");
-            let ip = preset.ip.to_string();
+            assert!(!args.contains(&"BatchMode=yes"), "{args:?}");
+            let ip = machine.ip().to_string();
             assert!(!args.iter().any(|a| a.contains(&ip)), "{args:?}");
         }
-        std::fs::remove_file(out).unwrap();
-        std::fs::remove_file(record).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn verified_sleep_requires_a_baseline_and_dispatches_once_to_that_endpoint() {
-        use std::net::TcpListener;
-
-        let ui = Ui::new(true, 4);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let jiji = presets::find("jiji").unwrap();
-        let sleep = jiji.sleep.as_ref().unwrap();
-        let ssh = Ssh {
-            host: "127.0.0.1",
-            port: listener.local_addr().unwrap().port(),
-            ..*jiji.ssh.as_ref().unwrap()
-        };
-        let port = ssh.port;
-        let command = ssh::command_line(sleep.command);
-        let tmp = tempfile::tempdir().unwrap();
-        let log = tmp.path().join("args");
-        let run = |status| {
-            let program = fake_ssh(
-                "verify",
-                &format!(
-                    "printf '%s\\n' \"$@\" >> '{}'; exit {status}",
-                    log.display()
-                ),
-            );
-            let result = request_sleep(&ui, program.to_str().unwrap(), "jiji", &ssh, sleep, false);
-            std::fs::remove_file(program).unwrap();
-            result.unwrap_err()
-        };
-        for (status, error) in [
-            (1, "sleep request failed"),
-            (255, "sleep request unconfirmed"),
-        ] {
-            assert_eq!(run(status), error);
-            let args = std::fs::read_to_string(&log).unwrap();
-            let args: Vec<_> = args.lines().collect();
-            assert!(args.contains(&"Hostname=127.0.0.1"));
-            assert!(args.contains(&"HostKeyAlias=jiji"));
-            assert!(args.windows(2).any(|w| w == ["-p", &port.to_string()]));
-            assert_eq!(args.iter().filter(|a| **a == command).count(), 1);
-            std::fs::remove_file(&log).unwrap();
-        }
-        drop(listener);
-        assert!(run(0).starts_with("sleep request not sent · couldn't connect to 127.0.0.1:"));
-        assert!(!log.exists());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn accepted_sleep_checks_the_same_listener_until_it_stays_down() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let jiji = presets::find("jiji").unwrap();
-        let ssh = Ssh {
-            host: "127.0.0.1",
-            port: listener.local_addr().unwrap().port(),
-            ..*jiji.ssh.as_ref().unwrap()
-        };
-        // Answer the baseline and one post-dispatch probe before going offline.
-        let server = thread::spawn(move || {
-            listener.accept().unwrap();
-            listener.accept().unwrap();
-        });
-        let result = request_sleep(
-            &Ui::new(true, 4),
-            "true",
-            "jiji",
-            &ssh,
-            jiji.sleep.as_ref().unwrap(),
-            false,
-        );
-        assert_eq!(
-            result.unwrap(),
-            "SSH stayed unreachable for 5s · consistent with sleep"
-        );
-        server.join().unwrap();
     }
 
     #[test]

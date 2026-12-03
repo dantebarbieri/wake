@@ -227,15 +227,20 @@ library that only depends on `mac_address`:
 
 ```toml
 [dependencies]
-wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.2.0", default-features = false }
+wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.0", default-features = false }
 ```
 
 | API | Does |
 |---|---|
-| `machines()`, `find(name)`, `this_machine()` | the presets as `Machine`s: `id`, `display_name`, `aliases`, `macs`, `ip`, `os`, `readiness`, `ssh`, `can_sleep`, `sleep_mode` |
+| `machines()`, `find(name)`, `this_machine()` | the presets as `Machine`s: `id`, `display_name`, `short_description`, `kind` (for icons), `aliases`, `macs`, `ip`, `os`, `readiness`, `ssh`, `can_sleep`, `sleep_mode` |
 | `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime` (sorted like `wake status`) |
-| `wake(machine, &WakeOptions)` | magic packets, plus IPMI for calcifer, optionally waiting until it answers: `WakeReport` or `WakeError` |
+| `wake(machine, &WakeOptions)`, `wake_with(&WakeTarget, …)` | magic packets (to a preset or any MAC via `WakeTarget::mac`), plus IPMI for calcifer, optionally waiting until it answers: `WakeReport` or `WakeError` |
 | `sleep(machine, &SleepOptions)` | the `--sleep` request, optionally verified: `SleepReport` or `SleepError` |
+
+`status_with`, `status_all_with`, `wake_with` and `sleep_with` also call a
+closure with each step as it happens (`StatusEvent`, `WakeEvent`,
+`SleepEvent`). The command line tool is built on these, so new behavior lands
+in both.
 
 The library never prints. Calls block, and every type is `Send + Sync`, so
 async callers can use `tokio::task::spawn_blocking`.
@@ -243,12 +248,13 @@ async callers can use `tokio::task::spawn_blocking`.
 Uptime and sleep use ssh like the tool does, but non-interactively
 (`BatchMode=yes`): the account running the library needs a passphrase-less key
 or agent authorized on each machine. `SshConfig` (in `StatusOptions::ssh` and
-`SleepOptions::ssh`) can choose the ssh program, an identity file, an SSH
+`SleepOptions::ssh` and `WakeOptions::ssh`) can choose the ssh program, an identity file, an SSH
 config file, a known_hosts file (listing hosts by their `.home.arpa` name,
 without a port) and the temporary directory. When a machine's `.home.arpa`
 name doesn't resolve, as when calcifer's DNS is down, the library connects to
-the preset's LAN IP instead and still checks the pinned host key. The tool
-keeps using the name only.
+the preset's LAN IP instead and still checks the pinned host key
+(`lan_fallback`). The tool turns that and `batch_mode` off, so it uses the name
+only and can prompt for a passphrase.
 
 ## Install
 

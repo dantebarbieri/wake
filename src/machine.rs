@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use crate::presets::{self, Mode, Os, Preset, PRESETS};
+use crate::presets::{self, Kind, Mode, Os, Preset, Ssh, PRESETS};
 
 /// A machine wake knows about. Cheap to copy; it refers to a built-in preset.
 #[derive(Clone, Copy)]
@@ -27,6 +27,16 @@ pub struct SshTarget {
     pub port: u16,
 }
 
+impl SshTarget {
+    pub(crate) fn of(ssh: &Ssh) -> Self {
+        SshTarget {
+            host: ssh.host,
+            user: ssh.user,
+            port: ssh.port,
+        }
+    }
+}
+
 impl Machine {
     /// The stable, lowercase id, such as `totoro` or `no-face`.
     pub fn id(&self) -> &'static str {
@@ -38,9 +48,20 @@ impl Machine {
         self.preset.display_name
     }
 
-    /// A one-line description, such as `Windows desktop (…)`.
+    /// A one-line description with caveats, as `wake list` shows it, such as
+    /// `Windows desktop (wired Ethernet must be plugged in)`.
     pub fn description(&self) -> &'static str {
         self.preset.description
+    }
+
+    /// A few words, such as `Windows desktop` or `Mac Studio`.
+    pub fn short_description(&self) -> &'static str {
+        self.preset.short_description
+    }
+
+    /// What sort of machine it is, for choosing an icon.
+    pub fn kind(&self) -> Kind {
+        self.preset.kind
     }
 
     /// Other names [`find`] accepts.
@@ -72,11 +93,7 @@ impl Machine {
 
     /// Where the machine is reached over SSH, if it is.
     pub fn ssh(&self) -> Option<SshTarget> {
-        self.preset.ssh.as_ref().map(|ssh| SshTarget {
-            host: ssh.host,
-            user: ssh.user,
-            port: ssh.port,
-        })
+        self.preset.ssh.as_ref().map(SshTarget::of)
     }
 
     /// Whether [`status`](crate::status) can read its uptime.
@@ -182,6 +199,8 @@ mod tests {
                 (
                     m.id(),
                     m.display_name(),
+                    m.short_description(),
+                    m.kind(),
                     m.os(),
                     m.readiness().service,
                     m.sleep_mode(),
@@ -195,14 +214,43 @@ mod tests {
                 (
                     "totoro",
                     "Totoro",
+                    "Windows desktop",
+                    Kind::Desktop,
                     Os::Windows,
                     "RDP",
                     Some(Mode::Hibernate),
                     false
                 ),
-                ("no-face", "No-Face", Os::MacOs, "SSH", None, false),
-                ("calcifer", "Calcifer", Os::Linux, "SSH", None, true),
-                ("jiji", "Jiji", Os::Linux, "SSH", Some(Mode::Sleep), false),
+                (
+                    "no-face",
+                    "No-Face",
+                    "Mac Studio",
+                    Kind::Mac,
+                    Os::MacOs,
+                    "SSH",
+                    None,
+                    false
+                ),
+                (
+                    "calcifer",
+                    "Calcifer",
+                    "Home server",
+                    Kind::Server,
+                    Os::Linux,
+                    "SSH",
+                    None,
+                    true
+                ),
+                (
+                    "jiji",
+                    "Jiji",
+                    "Steam Machine",
+                    Kind::Console,
+                    Os::Linux,
+                    "SSH",
+                    Some(Mode::Sleep),
+                    false
+                ),
             ]
         );
         let calcifer = find("calcifer").unwrap();
@@ -224,6 +272,10 @@ mod tests {
         send_sync::<crate::Status>();
         send_sync::<crate::StatusOptions>();
         send_sync::<crate::WakeOptions>();
+        send_sync::<crate::WakeTarget>();
+        send_sync::<crate::WakeEvent>();
+        send_sync::<crate::StatusEvent>();
+        send_sync::<crate::SleepEvent>();
         send_sync::<crate::WakeReport>();
         send_sync::<crate::WakeError>();
         send_sync::<crate::SleepOptions>();

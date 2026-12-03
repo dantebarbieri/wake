@@ -2,12 +2,13 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::machine::{Machine, Readiness};
-use crate::presets::{Mode, Sleep, Ssh, LAN_BROADCAST, WOL_PORT};
+use crate::machine::{Machine, Readiness, SshTarget};
+use crate::presets::{format_mac, Mode, Sleep, Ssh, LAN_BROADCAST, WOL_PORT};
 use crate::sleep_check::{self, Observation};
 use crate::ssh::{self, Outcome, SshConfig};
+use crate::uptime::{self, UptimeError};
 use crate::{format_secs, net};
 
 /// Whether and how [`wake`] asks a machine's BMC to power it on.
@@ -51,6 +52,10 @@ pub struct WakeOptions {
     /// Wait this long for the machine to answer, resending the magic packet
     /// every two seconds. `None`, the default, returns once it's sent.
     pub wait: Option<Duration>,
+    /// Read the uptime of a machine that's already awake; off by default.
+    pub uptime: bool,
+    /// How to reach the machine over SSH for its uptime.
+    pub ssh: SshConfig,
 }
 
 impl Default for WakeOptions {
@@ -62,8 +67,78 @@ impl Default for WakeOptions {
             precheck_timeout: Duration::from_millis(800),
             ipmi: Ipmi::default(),
             wait: None,
+            uptime: false,
+            ssh: SshConfig::default(),
         }
     }
+}
+
+/// Something [`wake_with`] can wake: a known machine, or any MAC address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeTarget {
+    /// The machine's id, or the MAC address as `AA:BB:CC:DD:EE:FF`.
+    pub name: String,
+    /// The known machine, if it is one.
+    pub machine: Option<Machine>,
+    /// Each MAC gets a magic packet.
+    pub macs: Vec<[u8; 6]>,
+    /// The port that answers once it's awake. Without one, nothing checks
+    /// whether it's already awake or waits for it.
+    pub readiness: Option<Readiness>,
+    /// A BMC to also ask to power it on over IPMI.
+    pub bmc: Option<Ipv4Addr>,
+}
+
+impl WakeTarget {
+    /// Any device, by MAC address. To wake a known machine by one of its
+    /// MACs, use [`find`](crate::find) instead.
+    pub fn mac(mac: [u8; 6]) -> Self {
+        WakeTarget {
+            name: format_mac(&mac),
+            machine: None,
+            macs: vec![mac],
+            readiness: None,
+            bmc: None,
+        }
+    }
+
+    /// Checks and waits for this port instead.
+    pub fn with_readiness(mut self, readiness: Readiness) -> Self {
+        self.readiness = Some(readiness);
+        self
+    }
+}
+
+impl From<Machine> for WakeTarget {
+    fn from(machine: Machine) -> Self {
+        WakeTarget {
+            name: machine.id().into(),
+            machine: Some(machine),
+            macs: machine.macs().to_vec(),
+            readiness: Some(machine.readiness()),
+            bmc: machine.bmc(),
+        }
+    }
+}
+
+/// What [`wake_with`] is doing, as it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakeEvent {
+    /// Checking whether it's already awake.
+    Checking(Readiness),
+    /// It's already awake; reading its uptime.
+    ReadingUptime(SshTarget),
+    /// The magic packets went out.
+    Sent { dest: SocketAddrV4 },
+    /// Running `ipmitool` to ask the BMC to power it on.
+    RequestingIpmi { bmc: Ipv4Addr },
+    /// What became of the BMC request, for targets with a BMC.
+    Ipmi(IpmiOutcome),
+    /// Waiting for it to answer.
+    Waiting(Readiness),
+    /// Still waiting; the magic packets went out again.
+    Resent { elapsed: Duration },
 }
 
 /// What became of a BMC power-on request.
@@ -85,9 +160,12 @@ pub enum IpmiOutcome {
 /// A machine that was awake or was sent a magic packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeReport {
-    pub machine: Machine,
+    /// The known machine; `None` for a [`WakeTarget::mac`].
+    pub machine: Option<Machine>,
     /// It answered before anything was sent, so nothing was.
     pub already_awake: bool,
+    /// Its uptime, when it was already awake and [`WakeOptions::uptime`] is on.
+    pub uptime: Option<Result<Duration, UptimeError>>,
     /// Where the magic packets went, unless it was already awake.
     pub sent_to: Option<SocketAddrV4>,
     pub ipmi: IpmiOutcome,
@@ -149,53 +227,85 @@ impl std::error::Error for WakeError {
 /// each of its MACs, asks its BMC to power it on if it has one, and waits if
 /// asked to.
 pub fn wake(machine: Machine, options: &WakeOptions) -> Result<WakeReport, WakeError> {
-    if machine.is_this_machine() {
+    wake_with(&machine.into(), options, |_| {})
+}
+
+/// Like [`wake`], for any target, calling `progress` as it goes.
+pub fn wake_with(
+    target: &WakeTarget,
+    options: &WakeOptions,
+    mut progress: impl FnMut(WakeEvent),
+) -> Result<WakeReport, WakeError> {
+    if let Some(machine) = target.machine.filter(|m| m.is_this_machine()) {
         return Err(WakeError::ThisMachine(machine));
     }
-    let readiness = machine.readiness();
-    if !options.force && net::probe(readiness.addr, options.precheck_timeout).is_ok() {
-        return Ok(WakeReport {
-            machine,
-            already_awake: true,
-            sent_to: None,
-            ipmi: IpmiOutcome::NotAttempted,
-            awake_after: None,
-        });
+    if let (Some(readiness), false) = (target.readiness, options.force) {
+        progress(WakeEvent::Checking(readiness));
+        if net::probe(readiness.addr, options.precheck_timeout).is_ok() {
+            let uptime = match target.machine {
+                Some(m) if options.uptime => m.preset.ssh.as_ref().map(|ssh| {
+                    progress(WakeEvent::ReadingUptime(SshTarget::of(ssh)));
+                    let endpoint = options.ssh.endpoint(ssh, m.ip());
+                    uptime::remote_with(&options.ssh, m.id(), ssh, endpoint, uptime::TIMEOUT)
+                }),
+                _ => None,
+            };
+            return Ok(WakeReport {
+                machine: target.machine,
+                already_awake: true,
+                uptime,
+                sent_to: None,
+                ipmi: IpmiOutcome::NotAttempted,
+                awake_after: None,
+            });
+        }
     }
     let dest = SocketAddrV4::new(options.broadcast, options.port);
-    for mac in machine.macs() {
+    for mac in &target.macs {
         net::send_magic_packet(mac, dest).map_err(|error| WakeError::Send { dest, error })?;
     }
-    let ipmi = match machine.bmc() {
-        Some(bmc) => ipmi_power_on(bmc, &options.ipmi),
+    progress(WakeEvent::Sent { dest });
+    let ipmi = match target.bmc {
+        Some(bmc) => {
+            let outcome = ipmi_power_on(bmc, &options.ipmi, &mut progress);
+            progress(WakeEvent::Ipmi(outcome.clone()));
+            outcome
+        }
         None => IpmiOutcome::NotAttempted,
     };
-    let awake_after = match options.wait {
-        None => None,
-        Some(wait) => Some(
-            net::wait_until_up(readiness.addr, wait, || {
-                for mac in machine.macs() {
+    let awake_after = match (target.readiness, options.wait) {
+        (Some(readiness), Some(wait)) => {
+            progress(WakeEvent::Waiting(readiness));
+            let start = Instant::now();
+            let answered = net::wait_until_up(readiness.addr, wait, || {
+                for mac in &target.macs {
+                    // The first burst went out; retries are best-effort for each MAC.
                     let _ = net::send_magic_packet(mac, dest);
                 }
-            })
-            .map_err(|last_error| WakeError::NoAnswer {
+                progress(WakeEvent::Resent {
+                    elapsed: start.elapsed(),
+                });
+            });
+            Some(answered.map_err(|last_error| WakeError::NoAnswer {
                 readiness,
                 waited: wait,
                 last_error,
                 ipmi: ipmi.clone(),
-            })?,
-        ),
+            })?)
+        }
+        _ => None,
     };
     Ok(WakeReport {
-        machine,
+        machine: target.machine,
         already_awake: false,
+        uptime: None,
         sent_to: Some(dest),
         ipmi,
         awake_after,
     })
 }
 
-fn ipmi_power_on(bmc: Ipv4Addr, ipmi: &Ipmi) -> IpmiOutcome {
+fn ipmi_power_on(bmc: Ipv4Addr, ipmi: &Ipmi, progress: &mut impl FnMut(WakeEvent)) -> IpmiOutcome {
     let (user, password) = match ipmi {
         Ipmi::Off => return IpmiOutcome::NotAttempted,
         Ipmi::FromEnv => {
@@ -209,6 +319,7 @@ fn ipmi_power_on(bmc: Ipv4Addr, ipmi: &Ipmi) -> IpmiOutcome {
         }
         Ipmi::Credentials { user, password } => (user.clone(), Some(password)),
     };
+    progress(WakeEvent::RequestingIpmi { bmc });
     let mut command = Command::new("ipmitool");
     // -E reads the password from IPMI_PASSWORD, keeping it off the command line.
     command.args([
@@ -251,6 +362,21 @@ impl Default for SleepOptions {
             ssh: SshConfig::default(),
         }
     }
+}
+
+/// What [`sleep_with`] is doing, as it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SleepEvent {
+    /// Sending the request over SSH.
+    Requesting {
+        ssh: SshTarget,
+        mode: Mode,
+        /// It's the machine running the library, so nothing will verify it.
+        this_machine: bool,
+    },
+    /// The request was accepted; watching SSH on `addr` stay offline.
+    Verifying { addr: SocketAddr, mode: Mode },
 }
 
 /// A sleep request the machine accepted.
@@ -320,28 +446,28 @@ impl std::error::Error for SleepError {}
 /// [`SleepOptions::verify`] is off, checks that SSH goes and stays offline.
 /// Blocks for up to about 45 s.
 pub fn sleep(machine: Machine, options: &SleepOptions) -> Result<SleepReport, SleepError> {
+    sleep_with(machine, options, |_| {})
+}
+
+/// Like [`sleep`], calling `progress` as it goes.
+pub fn sleep_with(
+    machine: Machine,
+    options: &SleepOptions,
+    mut progress: impl FnMut(SleepEvent),
+) -> Result<SleepReport, SleepError> {
     let preset = machine.preset;
     let (Some(ssh), Some(sleep)) = (&preset.ssh, &preset.sleep) else {
         return Err(SleepError::NotSupported(machine));
     };
-    // A machine can't watch itself go offline.
-    let verify = options.verify && !machine.is_this_machine();
-    let endpoint = dispatch_sleep(
-        &options.ssh,
+    let confirmed = request(
         machine.id(),
         ssh,
         sleep,
-        verify,
-        true,
-        Some(machine.ip()),
+        machine.ip(),
+        machine.is_this_machine(),
+        options,
+        &mut progress,
     )?;
-    let confirmed = match endpoint {
-        Some(addr) => {
-            confirm_sleep(addr, sleep.mode)?;
-            true
-        }
-        None => false,
-    };
     Ok(SleepReport {
         machine,
         mode: sleep.mode,
@@ -349,28 +475,55 @@ pub fn sleep(machine: Machine, options: &SleepOptions) -> Result<SleepReport, Sl
     })
 }
 
+/// Sends the request and, if verifying, confirms it; whether it confirmed.
+fn request(
+    alias: &str,
+    ssh: &Ssh,
+    sleep: &Sleep,
+    ip: Ipv4Addr,
+    this_machine: bool,
+    options: &SleepOptions,
+    progress: &mut dyn FnMut(SleepEvent),
+) -> Result<bool, SleepError> {
+    let mode = sleep.mode;
+    progress(SleepEvent::Requesting {
+        ssh: SshTarget::of(ssh),
+        mode,
+        this_machine,
+    });
+    // A machine can't watch itself go offline.
+    let verify = options.verify && !this_machine;
+    match dispatch(&options.ssh, alias, ssh, sleep, verify, ip)? {
+        Some(addr) => {
+            progress(SleepEvent::Verifying { addr, mode });
+            confirm(addr, mode)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 /// Sends the sleep request. With `verify`, first finds the endpoint that
-/// answers, connects to exactly it and returns it for [`confirm_sleep`].
-/// `fallback` is the LAN address to use when the SSH host name doesn't resolve.
-pub fn dispatch_sleep(
+/// answers, connects to exactly it and returns it for [`confirm`].
+fn dispatch(
     config: &SshConfig,
     alias: &str,
     ssh: &Ssh,
     sleep: &Sleep,
     verify: bool,
-    batch: bool,
-    fallback: Option<Ipv4Addr>,
+    ip: Ipv4Addr,
 ) -> Result<Option<SocketAddr>, SleepError> {
     let mode = sleep.mode;
     let not_sent = |reason| SleepError::NotSent { mode, reason };
     let endpoint = if verify {
         // Local before remote, so a missing ssh isn't reported as a network problem.
         ssh::installed(&config.program).map_err(not_sent)?;
+        let fallback = config.lan_fallback.then_some(ip);
         Some(sleep_check::reachable_endpoint(ssh.host, ssh.port, fallback).map_err(not_sent)?)
     } else {
-        fallback.and_then(|ip| ssh::fallback_endpoint(ssh, ip))
+        config.endpoint(ssh, ip)
     };
-    match ssh::run(config, alias, ssh, sleep.command, endpoint, batch) {
+    match ssh::run(config, alias, ssh, sleep.command, endpoint) {
         Outcome::Accepted => Ok(endpoint.filter(|_| verify)),
         Outcome::NotSent(reason) => Err(not_sent(reason)),
         Outcome::Failed(reason) => Err(SleepError::Failed { mode, reason }),
@@ -380,7 +533,7 @@ pub fn dispatch_sleep(
 }
 
 /// Watches `addr` after an accepted request until SSH stays offline for 5 s.
-pub fn confirm_sleep(addr: SocketAddr, mode: Mode) -> Result<(), SleepError> {
+fn confirm(addr: SocketAddr, mode: Mode) -> Result<(), SleepError> {
     let window = mode.window();
     match sleep_check::observe(addr, window) {
         Observation::SustainedLoss => Ok(()),
@@ -422,36 +575,280 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_mac_target_is_sent_its_packets_without_checks() {
+        use std::net::UdpSocket;
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let target = WakeTarget::mac(mac);
+        assert_eq!(target.name, "02:11:22:33:44:55");
+        let options = WakeOptions {
+            broadcast: Ipv4Addr::LOCALHOST,
+            port: receiver.local_addr().unwrap().port(),
+            wait: Some(Duration::from_secs(1)),
+            ..WakeOptions::default()
+        };
+        let mut events = Vec::new();
+        let report = wake_with(&target, &options, |e| events.push(e)).unwrap();
+        let dest = SocketAddrV4::new(options.broadcast, options.port);
+        assert_eq!(events, [WakeEvent::Sent { dest }]);
+        assert_eq!(report.machine, None);
+        assert_eq!(report.sent_to, Some(dest));
+        assert_eq!(report.awake_after, None);
+        let mut buf = [0u8; 200];
+        let (len, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], &net::magic_packet(&mac));
+    }
+
+    #[test]
+    fn wake_reports_its_steps_and_waits_for_the_readiness_port() {
+        use std::net::{TcpListener, UdpSocket};
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let readiness = Readiness {
+            addr,
+            service: "port",
+        };
+        let target = WakeTarget::mac([0x02, 0, 0, 0, 0, 1]).with_readiness(readiness);
+        let options = WakeOptions {
+            broadcast: Ipv4Addr::LOCALHOST,
+            port: receiver.local_addr().unwrap().port(),
+            wait: Some(Duration::from_secs(2)),
+            ..WakeOptions::default()
+        };
+        let mut events = Vec::new();
+        let report = wake_with(&target, &options, |e| events.push(e)).unwrap();
+        assert!(report.already_awake && report.sent_to.is_none());
+        assert_eq!(events, [WakeEvent::Checking(readiness)]);
+
+        events.clear();
+        let forced = WakeOptions {
+            force: true,
+            ..options
+        };
+        let report = wake_with(&target, &forced, |e| events.push(e)).unwrap();
+        let dest = SocketAddrV4::new(forced.broadcast, forced.port);
+        assert_eq!(
+            events,
+            [WakeEvent::Sent { dest }, WakeEvent::Waiting(readiness)]
+        );
+        assert!(report.awake_after.is_some());
+
+        drop(listener);
+        let err = wake_with(
+            &target,
+            &WakeOptions {
+                wait: Some(Duration::from_millis(500)),
+                ..forced
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with(&format!("no answer from port on {addr} within 0.5s (")),
+            "{err}"
+        );
+    }
+
+    /// Runs `request` for Jiji's sleep command against `ssh`, the way the
+    /// `wake` tool does: prompts allowed and no LAN fallback.
+    fn request_sleep(program: &str, ssh: &Ssh, verify: bool) -> Result<bool, SleepError> {
+        let jiji = crate::find("jiji").unwrap().preset;
+        let options = SleepOptions {
+            verify,
+            ssh: SshConfig::default()
+                .with_program(program)
+                .with_batch_mode(false)
+                .with_lan_fallback(false),
+        };
+        request(
+            "jiji",
+            ssh,
+            jiji.sleep.as_ref().unwrap(),
+            jiji.ip,
+            false,
+            &options,
+            &mut |_| {},
+        )
+    }
+
+    fn jiji_ssh(host: &'static str, port: u16) -> Ssh {
+        Ssh {
+            host,
+            port,
+            ..*crate::find("jiji").unwrap().preset.ssh.as_ref().unwrap()
+        }
+    }
+
+    /// An executable shell script standing in for ssh, which `ssh -V` finds.
+    #[cfg(unix)]
+    fn fake_ssh(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = -V ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unverified_sleep_names_only_the_dispatch_outcome() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unreachable = jiji_ssh("jiji.invalid", 22);
+        let lost = fake_ssh(
+            tmp.path(),
+            "lost",
+            "echo 'ssh: connection lost' >&2; exit 255",
+        );
+        let denied = fake_ssh(
+            tmp.path(),
+            "denied",
+            "echo 'deck@jiji.invalid: Permission denied (publickey).' >&2; exit 255",
+        );
+        let steam = fake_ssh(
+            tmp.path(),
+            "steam",
+            "echo 'Steam is not running or ready for deck' >&2; exit 1",
+        );
+        let killed = fake_ssh(tmp.path(), "killed", "kill -TERM $$");
+        for (ssh, want) in [
+            ("true", Ok(())),
+            ("false", Err("sleep request failed")),
+            (
+                steam.as_str(),
+                Err("sleep request failed · Steam is not running or ready for deck"),
+            ),
+            (lost.as_str(), Err("sleep request unconfirmed · connection lost")),
+            (
+                denied.as_str(),
+                Err("sleep request not sent · this machine's SSH key isn't authorized for deck@jiji.invalid"),
+            ),
+            (killed.as_str(), Err("sleep request unconfirmed")),
+            (
+                "/nonexistent/ssh",
+                Err("sleep request not sent · ssh isn't installed (install an OpenSSH client)"),
+            ),
+        ] {
+            assert_eq!(
+                request_sleep(ssh, &unreachable, false).map_err(|e| e.to_string()),
+                want.map(|()| false).map_err(String::from),
+                "{ssh}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_sleep_reports_a_missing_ssh_before_the_network() {
+        let unreachable = jiji_ssh("jiji.invalid", 22);
+        assert_eq!(
+            request_sleep("/nonexistent/ssh", &unreachable, true)
+                .unwrap_err()
+                .to_string(),
+            "sleep request not sent · ssh isn't installed (install an OpenSSH client)"
+        );
+        assert_eq!(
+            request_sleep("true", &unreachable, true)
+                .unwrap_err()
+                .to_string(),
+            "sleep request not sent · can't resolve jiji.invalid"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_sleep_requires_a_baseline_and_dispatches_once_to_that_endpoint() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ssh = jiji_ssh("127.0.0.1", port);
+        let jiji = crate::find("jiji").unwrap().preset;
+        let command = ssh::command_line(jiji.sleep.as_ref().unwrap().command);
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("args");
+        let run = |status| {
+            let program = fake_ssh(
+                tmp.path(),
+                "verify",
+                &format!(
+                    "printf '%s\\n' \"$@\" >> '{}'; exit {status}",
+                    log.display()
+                ),
+            );
+            request_sleep(&program, &ssh, true).unwrap_err().to_string()
+        };
+        for (status, error) in [
+            (1, "sleep request failed"),
+            (255, "sleep request unconfirmed"),
+        ] {
+            assert_eq!(run(status), error);
+            let args = std::fs::read_to_string(&log).unwrap();
+            let args: Vec<_> = args.lines().collect();
+            assert!(args.contains(&"Hostname=127.0.0.1"));
+            assert!(args.contains(&"HostKeyAlias=jiji"));
+            assert!(!args.contains(&"BatchMode=yes"));
+            assert!(args.windows(2).any(|w| w == ["-p", &port.to_string()]));
+            assert_eq!(args.iter().filter(|a| **a == command).count(), 1);
+            std::fs::remove_file(&log).unwrap();
+        }
+        drop(listener);
+        assert!(run(0).starts_with("sleep request not sent · couldn't connect to 127.0.0.1:"));
+        assert!(!log.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn accepted_sleep_checks_the_same_listener_until_it_stays_down() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ssh = jiji_ssh("127.0.0.1", listener.local_addr().unwrap().port());
+        // Answer the baseline and one post-dispatch probe before going offline.
+        let server = std::thread::spawn(move || {
+            listener.accept().unwrap();
+            listener.accept().unwrap();
+        });
+        assert_eq!(request_sleep("true", &ssh, true), Ok(true));
+        server.join().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn unresolvable_hosts_fall_back_to_the_lan_address_with_the_pinned_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("args");
-        let program = tmp.path().join("ssh");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = fake_ssh(
+            tmp.path(),
+            "ssh",
+            &format!("printf '%s\\n' \"$@\" > '{}'", log.display()),
+        );
         let jiji = crate::find("jiji").unwrap().preset;
-        let ssh = Ssh {
-            host: "jiji.invalid",
-            ..*jiji.ssh.as_ref().unwrap()
-        };
+        let ssh = jiji_ssh("jiji.invalid", 22);
         let config = SshConfig::default()
             .with_program(&program)
             .with_identity_file("/srv/wake/id_ed25519");
         let ip = Ipv4Addr::new(192, 0, 2, 9);
-        let sent = dispatch_sleep(
+        let sent = dispatch(
             &config,
             "jiji",
             &ssh,
             jiji.sleep.as_ref().unwrap(),
             false,
-            true,
-            Some(ip),
+            ip,
         );
         assert_eq!(sent, Ok(None));
         let args = std::fs::read_to_string(&log).unwrap();
