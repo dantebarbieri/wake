@@ -42,7 +42,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake jiji --sleep     Ask Steam to sleep and check that SSH stays offline
   wake jiji --sleep -W  Ask Steam to sleep without checking afterwards
   wake totoro --sleep   Hibernate Totoro and check that SSH stays offline
-  wake status           Show which machines are up, longest uptime first
+  wake status           Show which machines are up, longest awake first
   wake list             Show the presets";
 
 #[derive(Parser)]

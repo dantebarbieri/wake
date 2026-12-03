@@ -21,7 +21,7 @@ wake jiji --sleep        ask Steam to sleep, then check whether SSH stays offlin
 wake jiji --sleep -W     ask Steam to sleep without checking afterwards
 wake totoro --sleep      hibernate Totoro, then check whether SSH stays offline
 wake all                 wake every machine except this one
-wake status              show which machines are up, longest uptime first
+wake status              show which machines are up, longest awake first
 wake list                show the presets
 wake self-update         update to the latest release (--check to only look)
 ```
@@ -82,32 +82,34 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 ## Uptime
 
 For a machine that's up, `wake status` and `wake <TARGET>` read how long it
-has been running since it booted. `wake status` waits for every machine, then
-lists the longest uptime first, then machines that are up but whose uptime
-couldn't be read (quickest answer to the service check first), then machines
-that are down.
+has been awake since it last woke, whether from a boot or a resume from sleep
+or hibernation, and how long since it booted. `wake status` waits for every
+machine, then lists the longest awake first, then machines that are up but
+whose uptime couldn't be read (quickest answer to the service check first),
+then machines that are down.
 
 ```console
 $ wake status
-● no-face  up 10d 4h · SSH on 192.168.50.80:22
-● totoro   up 3d 3h · this machine
-● calcifer up 3d 2h · SSH on 192.168.50.100:28
+● no-face  up 10d 4h since boot · SSH on 192.168.50.80:22
+● calcifer up 3d 19h since boot · SSH on 192.168.50.100:28
+● totoro   up 9m since resume · this machine · 3d 20h since boot
 ○ jiji     down · no SSH on 192.168.50.9:22
-$ wake calcifer
-● calcifer already awake, up 3d 2h · SSH answered
+$ wake totoro
+● totoro already awake, up 9m since resume · RDP answered · 3d 20h since boot
 ```
 
-`wake` reads it over [SSH](#ssh), or directly on the machine running `wake`:
+`wake` reads both in one command over [SSH](#ssh), or directly on the machine
+running `wake`:
 
-| Machine | Command |
-|---|---|
-| `totoro` | Windows PowerShell: `Win32_OperatingSystem.LastBootUpTime` |
-| `no-face` | `sysctl -n kern.boottime` |
-| `calcifer`, `jiji` | `/proc/uptime` |
+| Machine | Since boot | Last resume |
+|---|---|---|
+| `totoro` | Windows PowerShell: `Win32_OperatingSystem.LastBootUpTime` | the newest `Microsoft-Windows-Power-Troubleshooter` event 1; a Fast Startup (`Microsoft-Windows-Kernel-Boot` event 27, boot type 1) counts as a boot |
+| `no-face` | `sysctl -n kern.boottime` | `sysctl -n kern.waketime` |
+| `calcifer`, `jiji` | `/proc/uptime` | the kernel journal's last `PM: suspend exit` (or hibernation exit) this boot |
 
-Time asleep counts: Linux and macOS keep counting through sleep, and Windows
-keeps its boot time through sleep, hibernation and Fast Startup, so a Totoro
-woken from `wake totoro --sleep` keeps counting from its last full boot.
+Time since boot includes time asleep. On Linux, reading the kernel journal
+needs membership in `wheel`, `adm` or `systemd-journal`; without it, a machine
+that has suspended shows `up … since boot · last resume unknown`.
 
 The read is best effort and never changes the exit code. It never prompts for
 a password or passphrase and gives up after 3 seconds; on failure the line
@@ -229,13 +231,13 @@ library that only depends on `mac_address`:
 
 ```toml
 [dependencies]
-wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.1", default-features = false }
+wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.4.0", default-features = false }
 ```
 
 | API | Does |
 |---|---|
 | `machines()`, `find(name)`, `this_machine()` | the presets as `Machine`s: `id`, `display_name`, `short_description`, `kind` (for icons), `aliases`, `macs`, `ip`, `os`, `readiness`, `ssh`, `can_sleep`, `sleep_mode` |
-| `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime` (sorted like `wake status`) |
+| `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime`: an `Uptime` with `awake` (since the last boot or resume), `total` (since boot) and `woke_from` (sorted like `wake status`) |
 | `wake(machine, &WakeOptions)`, `wake_with(&WakeTarget, …)` | magic packets (to a preset or any MAC via `WakeTarget::mac`), plus IPMI for calcifer, optionally waiting until it answers: `WakeReport` or `WakeError` |
 | `sleep(machine, &SleepOptions)` | the `--sleep` request, optionally verified: `SleepReport` or `SleepError` |
 

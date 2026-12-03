@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.1", default-features = false }
+//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.4.0", default-features = false }
 //! ```
 //!
 //! The library never prints. Every call blocks, for up to the timeouts it
