@@ -150,20 +150,24 @@ fn check(
     status
 }
 
-/// The `wake status` order: longest awake since its last wake first, then machines that are up
-/// without one, with the quicker answer breaking ties; machines that are down
-/// keep their order at the end.
+/// The `wake status` order: machines that are up, longest awake since their
+/// last wake first, counting an uptime that's missing or unread as zero, with
+/// the quicker answer to the readiness check breaking ties (so without
+/// uptimes, they're in the order they answered); then machines that are down.
+/// Remaining ties keep the order of [`machines`](crate::machines), so sorting
+/// any subset of statuses as they arrive agrees with the final order.
 pub fn sort_statuses(statuses: &mut [Status]) {
-    statuses.sort_by_key(|s| {
+    statuses.sort_by_cached_key(|s| {
         (
             s.latency.is_none(),
             Reverse(
                 s.uptime
                     .as_ref()
                     .and_then(|u| u.as_ref().ok())
-                    .map(|u| u.awake),
+                    .map_or(Duration::ZERO, |u| u.awake),
             ),
             s.latency,
+            machines().position(|m| m == s.machine),
         )
     });
 }
@@ -199,6 +203,33 @@ mod tests {
         assert_eq!(
             rows.map(|r| r.machine.id()),
             ["jiji", "no-face", "calcifer", "totoro"]
+        );
+    }
+
+    #[test]
+    fn missing_uptime_counts_as_zero_and_ties_go_to_the_quicker_answer() {
+        let row = |id, latency: Option<u64>, awake: Option<u64>| Status {
+            machine: crate::find(id).unwrap(),
+            this_machine: false,
+            latency: latency.map(Duration::from_millis),
+            uptime: awake.map(|awake| {
+                Ok(Uptime {
+                    total: Duration::from_secs(9_999),
+                    awake: Duration::from_secs(awake),
+                    woke_from: Some(uptime::WokeFrom::Boot),
+                })
+            }),
+        };
+        let mut rows = [
+            row("jiji", None, None),
+            row("calcifer", Some(30), None),
+            row("totoro", None, None),
+            row("no-face", Some(10), Some(0)),
+        ];
+        sort_statuses(&mut rows);
+        assert_eq!(
+            rows.map(|r| r.machine.id()),
+            ["no-face", "calcifer", "totoro", "jiji"]
         );
     }
 

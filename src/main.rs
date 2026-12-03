@@ -214,11 +214,30 @@ impl Ui {
         self.emit(glyph, name, msg);
     }
 
-    fn emit(&self, glyph: StyledObject<Emoji>, name: &str, msg: impl std::fmt::Display) {
-        let line = format!(
+    fn format(
+        &self,
+        glyph: StyledObject<Emoji>,
+        name: &str,
+        msg: impl std::fmt::Display,
+    ) -> String {
+        format!(
             "{glyph} {} {msg}",
             style(format!("{name:<w$}", w = self.width)).bold()
-        );
+        )
+    }
+
+    fn emit(&self, glyph: StyledObject<Emoji>, name: &str, msg: impl std::fmt::Display) {
+        self.print(self.format(glyph, name, msg));
+    }
+
+    /// A line without a machine name, unless --quiet.
+    fn note(&self, glyph: StyledObject<Emoji>, msg: impl std::fmt::Display) {
+        if !self.quiet {
+            self.print(format!("{glyph} {msg}"));
+        }
+    }
+
+    fn print(&self, line: String) {
         if self.mp.is_hidden() {
             if self.quiet {
                 eprintln!("{line}")
@@ -247,7 +266,10 @@ impl Ui {
 /// The time since it last woke, like `7m since resume`, and details: the time
 /// since boot after a resume (` · 3d 2h since boot`), or why the uptime is
 /// missing (` · no uptime: …`).
-fn uptime_parts(read: Option<Result<Uptime, UptimeError>>) -> (Option<String>, String) {
+fn uptime_parts(
+    read: Option<Result<Uptime, UptimeError>>,
+    footer: bool,
+) -> (Option<String>, String) {
     match read {
         Some(Ok(u)) => match u.woke_from {
             Some(WokeFrom::Resume) => (
@@ -263,6 +285,8 @@ fn uptime_parts(read: Option<Result<Uptime, UptimeError>>) -> (Option<String>, S
                 " · last resume unknown".into(),
             ),
         },
+        // Explained once, below `wake status`; `wake <TARGET>` has room for it.
+        Some(Err(UptimeError::Unauthorized { .. })) if footer => (None, " · no uptime".into()),
         Some(Err(e)) => (None, format!(" · no uptime: {e}")),
         None => (None, String::new()),
     }
@@ -373,7 +397,7 @@ fn wake_one(cli: &Cli, ui: &Ui, t: &WakeTarget) -> bool {
     let service = t.readiness.map_or("", |r| r.service);
     match result {
         Ok(report) if report.already_awake => {
-            let (up_for, why) = uptime_parts(report.uptime);
+            let (up_for, why) = uptime_parts(report.uptime, false);
             ui.line(
                 style(UP).green(),
                 name,
@@ -588,9 +612,10 @@ fn status(quiet: bool) -> bool {
         ssh: cli_ssh(),
         ..StatusOptions::default()
     };
-    let spinners: Mutex<HashMap<&str, ProgressBar>> = Mutex::default();
+    // Answered machines stay listed above the spinners, in `wake status` order.
+    let live: Mutex<(Spinners, Vec<(Status, ProgressBar)>)> = Mutex::default();
     let statuses = wake::status_all_with(&options, |m, event| {
-        let mut spinners = spinners.lock().unwrap();
+        let (spinners, answered) = &mut *live.lock().unwrap();
         match event {
             StatusEvent::Checking(r) => {
                 let pb = ui.spinner(m.id(), format!("checking {} on {}", r.service, r.addr));
@@ -606,29 +631,104 @@ fn status(quiet: bool) -> bool {
                     .or_insert_with(|| ui.spinner(m.id(), String::new()))
                     .set_message(msg);
             }
-            StatusEvent::Checked(_) => {
+            StatusEvent::Checked(s) => {
                 if let Some(pb) = spinners.remove(m.id()) {
                     pb.finish_and_clear();
+                    ui.mp.remove(&pb);
                 }
+                if ui.mp.is_hidden() {
+                    return;
+                }
+                let mut order: Vec<Status> = answered.iter().map(|(s, _)| s.clone()).collect();
+                order.push(s.clone());
+                wake::sort_statuses(&mut order);
+                let at = order
+                    .iter()
+                    .position(|o| o.machine == s.machine)
+                    .unwrap_or(0);
+                let row = ui.mp.insert(at, ProgressBar::new_spinner());
+                row.set_style(ProgressStyle::with_template("{msg}").unwrap());
+                row.finish_with_message(ui.format(status_glyph(&s), m.id(), status_message(&s)));
+                answered.insert(at, (s, row));
             }
             _ => {}
         }
     });
+    for (_, row) in live.into_inner().unwrap().1 {
+        row.finish_and_clear();
+        ui.mp.remove(&row);
+    }
     for s in &statuses {
-        let glyph = if s.awake() {
-            style(UP).green()
-        } else {
-            style(DOWN).dim()
-        };
-        ui.line(glyph, s.machine.id(), status_message(s));
+        ui.line(status_glyph(s), s.machine.id(), status_message(s));
+    }
+    if let Some(hint) = unauthorized_hint(&statuses, has_ssh_key()) {
+        ui.note(style(WARN).yellow(), hint);
     }
     statuses.len() == wake::machines().len() && statuses.iter().all(Status::awake)
+}
+
+type Spinners<'a> = HashMap<&'a str, ProgressBar>;
+
+fn status_glyph(s: &Status) -> StyledObject<Emoji<'static, 'static>> {
+    if s.awake() {
+        style(UP).green()
+    } else {
+        style(DOWN).dim()
+    }
+}
+
+/// One footer line for every machine that refused this machine's SSH keys,
+/// instead of the same reason on each line.
+fn unauthorized_hint(statuses: &[Status], has_key: bool) -> Option<String> {
+    let refused: Vec<String> = statuses
+        .iter()
+        .filter_map(|s| match &s.uptime {
+            Some(Err(UptimeError::Unauthorized { user, host })) => Some(format!("{user}@{host}")),
+            _ => None,
+        })
+        .collect();
+    if refused.is_empty() {
+        return None;
+    }
+    let to = refused.join(", ");
+    Some(if has_key {
+        format!(
+            "no uptime: this machine's SSH key isn't authorized {}",
+            style(format!("· add it for {to}")).dim()
+        )
+    } else {
+        format!(
+            "no uptime: this machine has no SSH key {}",
+            style(format!(
+                "· create one with ssh-keygen, then authorize it for {to}"
+            ))
+            .dim()
+        )
+    })
+}
+
+/// Whether `~/.ssh` holds one of the keys ssh offers by default.
+fn has_ssh_key() -> bool {
+    let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+        return true;
+    };
+    let dir = std::path::Path::new(&home).join(".ssh");
+    [
+        "id_ed25519",
+        "id_ecdsa",
+        "id_rsa",
+        "id_ed25519_sk",
+        "id_ecdsa_sk",
+        "id_dsa",
+    ]
+    .iter()
+    .any(|k| dir.join(k).is_file())
 }
 
 /// One `wake status` line, after the machine's name.
 fn status_message(s: &Status) -> String {
     let Readiness { addr, service } = s.machine.readiness();
-    let (up_for, why) = uptime_parts(s.uptime.clone());
+    let (up_for, why) = uptime_parts(s.uptime.clone(), true);
     let up = style(up_for.map_or("up".into(), |u| format!("up {u}"))).green();
     match s.latency {
         None => format!(
@@ -681,6 +781,39 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unauthorized_uptimes_get_one_footer() {
+        console::set_colors_enabled(false);
+        let row = |id: &str, uptime| Status {
+            machine: wake::find(id).unwrap(),
+            this_machine: false,
+            latency: Some(Duration::from_millis(5)),
+            uptime,
+        };
+        let refused = |user: &str, host: &str| {
+            Some(Err(UptimeError::Unauthorized {
+                user: user.into(),
+                host: host.into(),
+            }))
+        };
+        let rows = [
+            row("calcifer", refused("danteb", "calcifer.home.arpa")),
+            row("jiji", Some(Err(UptimeError::TimedOut))),
+            row("no-face", refused("dantebarbieri", "no-face.home.arpa")),
+        ];
+        assert!(status_message(&rows[0]).ends_with("· SSH on 192.168.50.100:28 · no uptime"));
+        assert!(status_message(&rows[1]).ends_with("· no uptime: timed out"));
+        assert_eq!(
+            unauthorized_hint(&rows, false).unwrap(),
+            "no uptime: this machine has no SSH key · create one with ssh-keygen, then \
+             authorize it for danteb@calcifer.home.arpa, dantebarbieri@no-face.home.arpa"
+        );
+        assert!(unauthorized_hint(&rows, true)
+            .unwrap()
+            .starts_with("no uptime: this machine's SSH key isn't authorized · add it for "));
+        assert_eq!(unauthorized_hint(&rows[1..2], true), None);
+    }
 
     fn names(args: &[&str], local: &[[u8; 6]]) -> (Vec<String>, Vec<String>) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();

@@ -38,9 +38,12 @@ pub enum WokeFrom {
 
 /// Why a machine's uptime couldn't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UptimeError {
     /// The command didn't finish in time.
     TimedOut,
+    /// The machine refused this machine's SSH keys for `user@host`.
+    Unauthorized { user: String, host: String },
     /// The command printed something other than the expected seconds.
     UnexpectedOutput,
     /// ssh or the command failed; a brief reason, such as an unauthorized key.
@@ -51,6 +54,12 @@ impl fmt::Display for UptimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UptimeError::TimedOut => f.write_str("timed out"),
+            UptimeError::Unauthorized { user, host } => {
+                write!(
+                    f,
+                    "this machine's SSH key isn't authorized for {user}@{host}"
+                )
+            }
             UptimeError::UnexpectedOutput => f.write_str("unexpected output"),
             UptimeError::Failed(reason) => f.write_str(reason),
         }
@@ -58,15 +67,6 @@ impl fmt::Display for UptimeError {
 }
 
 impl std::error::Error for UptimeError {}
-
-impl From<CaptureError> for UptimeError {
-    fn from(e: CaptureError) -> Self {
-        match e {
-            CaptureError::TimedOut => UptimeError::TimedOut,
-            CaptureError::Failed(reason) => UptimeError::Failed(reason),
-        }
-    }
-}
 
 /// Reads the uptime over SSH, connecting to `endpoint` if given.
 pub fn remote_with(
@@ -76,9 +76,16 @@ pub fn remote_with(
     endpoint: Option<SocketAddr>,
     timeout: Duration,
 ) -> Result<Uptime, UptimeError> {
-    parse(&ssh::capture(
-        config, alias, ssh, ssh.uptime, endpoint, timeout,
-    )?)
+    let out =
+        ssh::capture(config, alias, ssh, ssh.uptime, endpoint, timeout).map_err(|e| match e {
+            CaptureError::TimedOut => UptimeError::TimedOut,
+            CaptureError::Unauthorized => UptimeError::Unauthorized {
+                user: ssh.user.to_string(),
+                host: ssh.host.to_string(),
+            },
+            CaptureError::Failed(reason) => UptimeError::Failed(reason),
+        })?;
+    parse(&out)
 }
 
 pub fn local_within(command: Remote, timeout: Duration) -> Result<Uptime, UptimeError> {

@@ -83,10 +83,12 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
 
 For a machine that's up, `wake status` and `wake <TARGET>` read how long it
 has been awake since it last woke, whether from a boot or a resume from sleep
-or hibernation, and how long since it booted. `wake status` waits for every
-machine, then lists the longest awake first, then machines that are up but
-whose uptime couldn't be read (quickest answer to the service check first),
-then machines that are down.
+or hibernation, and how long since it booted. `wake status` lists each machine
+as it answers, in order: machines that are up, longest awake first (an
+uptime that couldn't be read counts as zero, and the quicker answer to the
+service check breaks ties, so without uptimes they're in the order they
+answered), then machines that are down. Machines still being checked stay
+below them.
 
 ```console
 $ wake status
@@ -113,8 +115,19 @@ that has suspended shows `up … since boot · last resume unknown`.
 
 The read is best effort and never changes the exit code. It never prompts for
 a password or passphrase and gives up after 3 seconds; on failure the line
-says why, for example `no uptime: this machine's SSH key isn't authorized for
-dantebarbieri@no-face.home.arpa`. `-q` skips it.
+says why, for example `no uptime: timed out`. When machines refuse this
+machine's SSH key, `wake status` marks their lines `no uptime` and explains
+once below them, saying whether the machine has no key in `~/.ssh` at all:
+
+```console
+$ wake status
+● totoro   up · RDP on 192.168.50.180:3389 · no uptime
+● no-face  up · SSH on 192.168.50.80:22 · no uptime
+○ jiji     down · no SSH on 192.168.50.9:22
+▲ no uptime: this machine has no SSH key · create one with ssh-keygen, then authorize it for Dante@totoro.home.arpa, dantebarbieri@no-face.home.arpa
+```
+
+`-q` skips the read.
 
 ## Sleep
 
@@ -231,13 +244,13 @@ library that only depends on `mac_address`:
 
 ```toml
 [dependencies]
-wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.4.0", default-features = false }
+wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.5.0", default-features = false }
 ```
 
 | API | Does |
 |---|---|
 | `machines()`, `find(name)`, `this_machine()` | the presets as `Machine`s: `id`, `display_name`, `short_description`, `kind` (for icons), `aliases`, `macs`, `ip`, `os`, `readiness`, `ssh`, `can_sleep`, `sleep_mode` |
-| `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime`: an `Uptime` with `awake` (since the last boot or resume), `total` (since boot) and `woke_from` (sorted like `wake status`) |
+| `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime`: an `Uptime` with `awake` (since the last boot or resume), `total` (since boot) and `woke_from`, or an `UptimeError` such as `Unauthorized { user, host }` (sorted like `wake status`; see `sort_statuses`) |
 | `wake(machine, &WakeOptions)`, `wake_with(&WakeTarget, …)` | magic packets (to a preset or any MAC via `WakeTarget::mac`), plus IPMI for calcifer, optionally waiting until it answers: `WakeReport` or `WakeError` |
 | `sleep(machine, &SleepOptions)` | the `--sleep` request, optionally verified: `SleepReport` or `SleepError` |
 
