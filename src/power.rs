@@ -8,7 +8,7 @@ use crate::machine::{Machine, Readiness, SshTarget};
 use crate::presets::{format_mac, Mode, Sleep, Ssh, LAN_BROADCAST, WOL_PORT};
 use crate::sleep_check::{self, Observation};
 use crate::ssh::{self, Outcome, SshConfig};
-use crate::uptime::{self, UptimeError};
+use crate::uptime::{self, Uptime, UptimeError};
 use crate::{format_secs, net};
 
 /// Whether and how [`wake`] asks a machine's BMC to power it on.
@@ -217,7 +217,7 @@ pub struct WakeReport {
     /// It answered before anything was sent, so nothing was.
     pub already_awake: bool,
     /// Its uptime, when it was already awake and [`WakeOptions::uptime`] is on.
-    pub uptime: Option<Result<Duration, UptimeError>>,
+    pub uptime: Option<Result<Uptime, UptimeError>>,
     /// Where the magic packets went, unless it was already awake.
     pub sent_to: Option<SocketAddrV4>,
     pub ipmi: IpmiOutcome,
