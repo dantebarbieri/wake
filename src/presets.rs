@@ -7,8 +7,8 @@ use std::time::Duration;
 pub const LAN_BROADCAST: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 255);
 pub const WOL_PORT: u16 = 9;
 
-/// How `wake <name> --sleep` asks the machine to sleep over SSH.
-pub struct Sleep {
+/// How `wake` reaches the machine over SSH, for its uptime and `--sleep`.
+pub struct Ssh {
     /// A name that resolves both at home and over Tailscale, unlike `ip`.
     pub host: &'static str,
     pub user: &'static str,
@@ -16,6 +16,12 @@ pub struct Sleep {
     pub port: u16,
     /// The machine's public host key, as in known_hosts: `<type> <base64>`.
     pub host_key: &'static str,
+    /// Prints the whole seconds since the machine booted.
+    pub uptime: Remote,
+}
+
+/// How `wake <name> --sleep` asks the machine to sleep over SSH.
+pub struct Sleep {
     pub mode: Mode,
     pub command: Remote,
 }
@@ -61,6 +67,19 @@ pub enum Remote {
     PowerShell(&'static str),
 }
 
+/// Counts time asleep, like `uptime`.
+const LINUX_UPTIME: Remote = Remote::Shell("cut -d. -f1 /proc/uptime");
+
+/// Computed on the Mac, so clock skew between machines doesn't matter.
+const MACOS_UPTIME: Remote =
+    Remote::Shell("sysctl -n kern.boottime | awk -v now=\"$(date +%s)\" '{ print now - $4 }'");
+
+/// Windows keeps its boot time through sleep, hibernation and Fast Startup.
+const WINDOWS_UPTIME: Remote = Remote::PowerShell(
+    "$ProgressPreference = 'SilentlyContinue'; \
+     [long]((Get-Date) - (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime).TotalSeconds",
+);
+
 /// Exits 1 with one line on stderr if Totoro can't hibernate. Otherwise it hands
 /// `shutdown /h` to a detached process and exits 0.
 const TOTORO_HIBERNATE: &str = r#"$ErrorActionPreference = 'Stop'
@@ -88,7 +107,8 @@ pub struct Preset {
     pub check: (u16, &'static str),
     /// BMC that can power the machine on over IPMI.
     pub bmc: Option<Ipv4Addr>,
-    /// Supports `--sleep`.
+    pub ssh: Option<Ssh>,
+    /// Supports `--sleep`; needs `ssh`.
     pub sleep: Option<Sleep>,
     /// Shown when the machine doesn't come up.
     pub hint: &'static str,
@@ -103,12 +123,15 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 180),
         check: (3389, "RDP"),
         bmc: None,
-        sleep: Some(Sleep {
+        ssh: Some(Ssh {
             host: "totoro.home.arpa",
             user: "Dante",
             port: 22,
             // SHA256:lXXYWYmOKqyWoa9z2pkMSC3WUcQ6vD41MPNV8aTnnbg
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILr9TuFw9DYkBBYFjfFdNbTAeMtW4hwVpvNWQ0Xq9a2x",
+            uptime: WINDOWS_UPTIME,
+        }),
+        sleep: Some(Sleep {
             mode: Mode::Hibernate,
             command: Remote::PowerShell(TOTORO_HIBERNATE),
         }),
@@ -122,6 +145,14 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 80),
         check: (22, "SSH"),
         bmc: None,
+        ssh: Some(Ssh {
+            host: "no-face.home.arpa",
+            user: "dantebarbieri",
+            port: 22,
+            // SHA256:JwXs0y3HzCuH8G5kJkC5lsNbZyORnaZQWadotbaitAc
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPSDYpi6LjeJ4Mc5diZQ8W6w6oZHdBtAcxUxtkI1C614",
+            uptime: MACOS_UPTIME,
+        }),
         sleep: None,
         hint: "A Mac that was shut down (not asleep) can't be woken over the network.",
     },
@@ -137,6 +168,14 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 100),
         check: (28, "SSH"),
         bmc: Some(Ipv4Addr::new(192, 168, 50, 50)),
+        ssh: Some(Ssh {
+            host: "calcifer.home.arpa",
+            user: "danteb",
+            port: 28,
+            // SHA256:OUEKGfTPL8kfxQSZSgm75FBgiy/gboj4KqiA7SgbUVA
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGvNiCEWTJrc3Zmht1FL1ovqH811ofTydsZ56JPFGzpM",
+            uptime: LINUX_UPTIME,
+        }),
         sleep: None,
         hint: "Power it on from the BMC: set WAKE_IPMI_USER and IPMI_PASSWORD, or use https://192.168.50.50.",
     },
@@ -148,12 +187,15 @@ pub const PRESETS: &[Preset] = &[
         ip: Ipv4Addr::new(192, 168, 50, 9),
         check: (22, "SSH"),
         bmc: None,
-        sleep: Some(Sleep {
+        ssh: Some(Ssh {
             host: "jiji.home.arpa",
             user: "deck",
             port: 22,
             // SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJQYWFwDjbnou8+M8SDUkyW/2yWAhqoaXZwNP2xqwX/4",
+            uptime: LINUX_UPTIME,
+        }),
+        sleep: Some(Sleep {
             mode: Mode::Sleep,
             // -ifrunning alone can silently do nothing; a stale FIFO alone isn't a client either.
             command: Remote::Shell(
