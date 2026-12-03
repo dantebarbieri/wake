@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.0", default-features = false }
+//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.1", default-features = false }
 //! ```
 //!
 //! The library never prints. Every call blocks, for up to the timeouts it
@@ -59,8 +59,8 @@ use std::time::Duration;
 pub use machine::{find, machines, this_machine, Machine, Readiness, SshTarget};
 pub use net::local_macs;
 pub use power::{
-    sleep, sleep_with, wake, wake_with, Ipmi, IpmiOutcome, SleepError, SleepEvent, SleepOptions,
-    SleepReport, WakeError, WakeEvent, WakeOptions, WakeReport, WakeTarget,
+    sleep, sleep_with, wake, wake_with, Ipmi, IpmiOutcome, IpmiPrivilege, SleepError, SleepEvent,
+    SleepOptions, SleepReport, WakeError, WakeEvent, WakeOptions, WakeReport, WakeTarget,
 };
 pub use presets::{format_mac, parse_mac, Kind, Mode as SleepMode, Os, LAN_BROADCAST, WOL_PORT};
 pub use ssh::SshConfig;
