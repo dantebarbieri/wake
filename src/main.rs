@@ -14,8 +14,8 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use wake::{
     format_mac, format_secs as secs, format_uptime, Ipmi, IpmiOutcome, Machine, Readiness,
-    SleepEvent, SleepMode, SleepOptions, SshConfig, Status, StatusEvent, StatusOptions,
-    UptimeError, WakeError, WakeEvent, WakeOptions, WakeTarget,
+    SleepEvent, SleepMode, SleepOptions, SshConfig, Status, StatusEvent, StatusOptions, Uptime,
+    UptimeError, WakeError, WakeEvent, WakeOptions, WakeTarget, WokeFrom,
 };
 
 const DEFAULT_WAIT_SECS: &str = "240";
@@ -42,7 +42,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake jiji --sleep     Ask Steam to sleep and check that SSH stays offline
   wake jiji --sleep -W  Ask Steam to sleep without checking afterwards
   wake totoro --sleep   Hibernate Totoro and check that SSH stays offline
-  wake status           Show which machines are up, longest uptime first
+  wake status           Show which machines are up, longest awake first
   wake list             Show the presets";
 
 #[derive(Parser)]
@@ -244,10 +244,25 @@ impl Ui {
     }
 }
 
-/// The formatted uptime, or details saying why it's missing (` · no uptime: …`).
-fn uptime_parts(read: Option<Result<Duration, UptimeError>>) -> (Option<String>, String) {
+/// The time since it last woke, like `7m since resume`, and details: the time
+/// since boot after a resume (` · 3d 2h since boot`), or why the uptime is
+/// missing (` · no uptime: …`).
+fn uptime_parts(read: Option<Result<Uptime, UptimeError>>) -> (Option<String>, String) {
     match read {
-        Some(Ok(d)) => (Some(format_uptime(d)), String::new()),
+        Some(Ok(u)) => match u.woke_from {
+            Some(WokeFrom::Resume) => (
+                Some(format!("{} since resume", format_uptime(u.awake))),
+                format!(" · {} since boot", format_uptime(u.total)),
+            ),
+            Some(WokeFrom::Boot) => (
+                Some(format!("{} since boot", format_uptime(u.total))),
+                String::new(),
+            ),
+            _ => (
+                Some(format!("{} since boot", format_uptime(u.total))),
+                " · last resume unknown".into(),
+            ),
+        },
         Some(Err(e)) => (None, format!(" · no uptime: {e}")),
         None => (None, String::new()),
     }

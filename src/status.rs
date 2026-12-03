@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::machine::{machines, Machine, Readiness, SshTarget};
 use crate::ssh::SshConfig;
-use crate::uptime::{self, UptimeError};
+use crate::uptime::{self, Uptime, UptimeError};
 
 /// How [`status`] checks a machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub struct Status {
     pub latency: Option<Duration>,
     /// Time since the machine booted, which includes any time asleep. `None`
     /// when the machine is down, has no SSH, or uptime is turned off.
-    pub uptime: Option<Result<Duration, UptimeError>>,
+    pub uptime: Option<Result<Uptime, UptimeError>>,
 }
 
 impl Status {
@@ -150,14 +150,19 @@ fn check(
     status
 }
 
-/// The `wake status` order: longest uptime first, then machines that are up
+/// The `wake status` order: longest awake since its last wake first, then machines that are up
 /// without one, with the quicker answer breaking ties; machines that are down
 /// keep their order at the end.
 pub fn sort_statuses(statuses: &mut [Status]) {
     statuses.sort_by_key(|s| {
         (
             s.latency.is_none(),
-            Reverse(s.uptime.as_ref().and_then(|u| u.as_ref().ok()).copied()),
+            Reverse(
+                s.uptime
+                    .as_ref()
+                    .and_then(|u| u.as_ref().ok())
+                    .map(|u| u.awake),
+            ),
             s.latency,
         )
     });
@@ -169,25 +174,31 @@ mod tests {
 
     #[test]
     fn sorts_like_wake_status() {
-        let row = |id, latency: Option<u64>, uptime: Option<u64>| Status {
+        let row = |id, latency: Option<u64>, uptime: Option<(u64, u64)>| Status {
             machine: crate::find(id).unwrap(),
             this_machine: false,
             latency: latency.map(Duration::from_millis),
-            uptime: uptime.map(|h| Ok(Duration::from_secs(h * 3_600))),
+            uptime: uptime.map(|(total, awake): (u64, u64)| {
+                Ok(Uptime {
+                    total: Duration::from_secs(total * 3_600),
+                    awake: Duration::from_secs(awake * 3_600),
+                    woke_from: Some(uptime::WokeFrom::Resume),
+                })
+            }),
         };
         let mut rows = [
             row("totoro", None, None),
-            row("no-face", Some(1), None),
+            row("no-face", Some(1), Some((500, 2))),
             Status {
                 uptime: Some(Err(UptimeError::TimedOut)),
                 ..row("calcifer", Some(0), None)
             },
-            row("jiji", Some(40), Some(240)),
+            row("jiji", Some(40), Some((240, 240))),
         ];
         sort_statuses(&mut rows);
         assert_eq!(
             rows.map(|r| r.machine.id()),
-            ["jiji", "calcifer", "no-face", "totoro"]
+            ["jiji", "no-face", "calcifer", "totoro"]
         );
     }
 
@@ -216,7 +227,7 @@ mod tests {
                 StatusEvent::Checked(status.clone())
             ]
         );
-        assert!(status.uptime.unwrap().unwrap() > Duration::ZERO);
+        assert!(status.uptime.unwrap().unwrap().total > Duration::ZERO);
 
         let quiet = StatusOptions {
             uptime: false,

@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.1", default-features = false }
+//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.4.0", default-features = false }
 //! ```
 //!
 //! The library never prints. Every call blocks, for up to the timeouts it
@@ -19,7 +19,7 @@
 //!
 //! for status in wake::status_all(&StatusOptions::default()) {
 //!     let uptime = status.uptime.as_ref().and_then(|u| u.as_ref().ok());
-//!     let uptime = uptime.map(|u| wake::format_uptime(*u));
+//!     let uptime = uptime.map(|u| wake::format_uptime(u.awake));
 //!     println!("{} awake={} up={uptime:?}", status.machine.id(), status.awake());
 //! }
 //! let totoro = wake::find("totoro").unwrap();
@@ -68,7 +68,7 @@ pub use status::{
     sort_statuses, status, status_all, status_all_with, status_with, Status, StatusEvent,
     StatusOptions,
 };
-pub use uptime::UptimeError;
+pub use uptime::{Uptime, UptimeError, WokeFrom};
 
 /// An uptime in its two largest units, like `3d 2h`, `5h 12m` or `42s`.
 pub fn format_uptime(uptime: Duration) -> String {

@@ -67,17 +67,51 @@ pub enum Remote {
     PowerShell(&'static str),
 }
 
-/// Counts time asleep, like `uptime`.
-const LINUX_UPTIME: Remote = Remote::Shell("cut -d. -f1 /proc/uptime");
+// Uptime commands print `<seconds since boot> <seconds since waking> boot|resume`,
+// or only the first number when they can't tell when it last woke. They're
+// computed on the machine, so clock skew between machines doesn't matter, and
+// extend PATH so a service's minimal one works.
 
-/// Computed on the Mac, so clock skew between machines doesn't matter.
-const MACOS_UPTIME: Remote =
-    Remote::Shell("sysctl -n kern.boottime | awk -v now=\"$(date +%s)\" '{ print now - $4 }'");
+/// /proc/uptime counts time asleep. The kernel logs each resume from suspend
+/// or hibernation; reading it needs journal access (wheel, adm or
+/// systemd-journal), but a machine that never suspended doesn't need it.
+const LINUX_UPTIME: Remote = Remote::Shell(
+    "PATH=\"$PATH:/run/current-system/sw/bin:/usr/bin:/bin\"; \
+     up=$(cut -d. -f1 /proc/uptime); now=$(date +%s); \
+     r=$(journalctl -q -k -b -o short-unix --no-pager -g 'PM: (suspend|hibernation: hibernation) exit' 2>/dev/null | tail -n 1 | cut -d. -f1); \
+     n=$(cat /sys/power/suspend_stats/success 2>/dev/null); \
+     if [ -n \"$r\" ]; then echo \"$up $((now - r)) resume\"; \
+     elif [ \"${n:-0}\" = 0 ]; then echo \"$up $up boot\"; \
+     else echo \"$up\"; fi",
+);
 
-/// Windows keeps its boot time through sleep, hibernation and Fast Startup.
+/// kern.waketime is zero until the Mac first wakes from sleep.
+const MACOS_UPTIME: Remote = Remote::Shell(
+    "/usr/sbin/sysctl -n kern.boottime kern.waketime | \
+     /usr/bin/awk -v now=\"$(/bin/date +%s)\" \
+     'NR == 1 { b = $4 + 0 } NR == 2 { w = $4 + 0 } \
+     END { if (w > b) print now - b, now - w, \"resume\"; else print now - b, now - b, \"boot\" }'",
+);
+
+/// LastBootUpTime survives sleep, hibernation and Fast Startup. Kernel-Boot
+/// event 27 gives the boot type (1 is Fast Startup, counted as a boot), and
+/// Power-Troubleshooter event 1 marks each resume from sleep or hibernation,
+/// logged once the clock is right again.
 const WINDOWS_UPTIME: Remote = Remote::PowerShell(
-    "$ProgressPreference = 'SilentlyContinue'; \
-     [long]((Get-Date) - (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime).TotalSeconds",
+    r#"$ProgressPreference = 'SilentlyContinue'
+$now = Get-Date
+$boot = (Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime).LastBootUpTime
+$woke = $boot; $from = 'boot'
+$events = @(Get-WinEvent -MaxEvents 20 -ErrorAction SilentlyContinue -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter', 'Microsoft-Windows-Kernel-Boot'; Id = 1, 27 })
+$resume = $events | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-Power-Troubleshooter' -and $_.Id -eq 1 } | Select-Object -First 1
+$start = $events | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-Kernel-Boot' -and $_.Id -eq 27 } | Select-Object -First 1
+if ($start -and $start.Properties[0].Value -eq 1 -and $start.TimeCreated -gt $boot -and -not ($resume -and $resume.TimeCreated -gt $start.TimeCreated.AddMinutes(2))) {
+    $boot = $start.TimeCreated; $woke = $boot
+} elseif ($resume -and $resume.TimeCreated -gt $boot) {
+    $woke = $resume.TimeCreated; $from = 'resume'
+}
+'{0} {1} {2}' -f [long]($now - $boot).TotalSeconds, [long]($now - $woke).TotalSeconds, $from
+"#,
 );
 
 /// Exits 1 with one line on stderr if Totoro can't hibernate. Otherwise it hands
