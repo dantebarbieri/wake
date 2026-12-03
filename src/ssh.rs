@@ -170,6 +170,8 @@ impl Drop for KnownHosts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
     TimedOut,
+    /// The server refused this machine's keys.
+    Unauthorized,
     /// ssh or the command failed; a brief reason.
     Failed(String),
 }
@@ -178,6 +180,7 @@ impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CaptureError::TimedOut => f.write_str("timed out"),
+            CaptureError::Unauthorized => f.write_str("unauthorized"),
             CaptureError::Failed(reason) => f.write_str(reason),
         }
     }
@@ -274,6 +277,10 @@ pub fn capture(
     let out = output_within(Command::new(&config.program).args(args), timeout)
         .map_err(|e| failed(spawn_error(e)))?
         .ok_or(CaptureError::TimedOut)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if unauthorized(out.status.code(), &stderr) {
+        return Err(CaptureError::Unauthorized);
+    }
     match outcome(
         out.status.code(),
         &String::from_utf8_lossy(&out.stderr),
@@ -355,6 +362,14 @@ fn kill(mut child: Child) {
     let _ = child.wait();
 }
 
+/// The server refused every key ssh offered.
+fn unauthorized(code: Option<i32>, stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    code == Some(255)
+        && (stderr.contains("permission denied")
+            || stderr.contains("too many authentication failures"))
+}
+
 /// Exit status 255 is ssh's own failure, unless the remote command chose it.
 fn outcome(code: Option<i32>, stderr: &str, ssh: &Ssh, port: u16) -> Outcome {
     let lines: Vec<&str> = stderr
@@ -374,12 +389,10 @@ fn outcome(code: Option<i32>, stderr: &str, ssh: &Ssh, port: u16) -> Outcome {
     let host = ssh.host;
     match code {
         Some(0) => Outcome::Accepted,
-        Some(255) if says("permission denied") || says("too many authentication failures") => {
-            Outcome::NotSent(format!(
-                "this machine's SSH key isn't authorized for {}@{host}",
-                ssh.user
-            ))
-        }
+        _ if unauthorized(code, stderr) => Outcome::NotSent(format!(
+            "this machine's SSH key isn't authorized for {}@{host}",
+            ssh.user
+        )),
         Some(255)
             if says("host key verification failed")
                 || says("remote host identification has changed") =>
