@@ -3,18 +3,20 @@ mod presets;
 mod sleep_check;
 mod ssh;
 mod update;
+mod uptime;
 
+use std::cmp::Reverse;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::{Command, ExitCode};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 use console::{style, Emoji, StyledObject};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use presets::{format_mac, Preset, Sleep, PRESETS};
+use presets::{format_mac, Preset, Sleep, Ssh, PRESETS};
 
 const DEFAULT_WAIT_SECS: &str = "240";
 const PRECHECK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -40,7 +42,7 @@ const EXAMPLES: &str = "\x1b[1;32mExamples:\x1b[0m
   wake jiji --sleep     Ask Steam to sleep and check that SSH stays offline
   wake jiji --sleep -W  Ask Steam to sleep without checking afterwards
   wake totoro --sleep   Hibernate Totoro and check that SSH stays offline
-  wake status           Show which machines are up
+  wake status           Show which machines are up, longest uptime first
   wake list             Show the presets";
 
 #[derive(Parser)]
@@ -100,7 +102,7 @@ struct Cli {
 enum Cmd {
     /// Show the machines wake knows about
     List,
-    /// Show which machines are up
+    /// Show which machines are up and how long since they booted
     Status,
     /// Update wake to the latest release
     SelfUpdate {
@@ -122,16 +124,18 @@ struct Target {
     macs: Vec<[u8; 6]>,
     check: Option<(SocketAddrV4, &'static str)>,
     bmc: Option<Ipv4Addr>,
+    ssh: Option<&'static Ssh>,
     hint: Option<&'static str>,
 }
 
 impl Target {
-    fn from_preset(p: &Preset) -> Self {
+    fn from_preset(p: &'static Preset) -> Self {
         Target {
             name: p.name.into(),
             macs: p.macs.to_vec(),
             check: Some((SocketAddrV4::new(p.ip, p.check.0), p.check.1)),
             bmc: p.bmc,
+            ssh: p.ssh.as_ref(),
             hint: Some(p.hint),
         }
     }
@@ -175,6 +179,7 @@ fn resolve(
                         macs: vec![mac],
                         check: None,
                         bmc: None,
+                        ssh: None,
                         hint: None,
                     },
                     &mut skipped,
@@ -185,12 +190,14 @@ fn resolve(
     Ok((targets, skipped))
 }
 
+type SleepTarget = (&'static Preset, &'static Ssh, &'static Sleep);
+
 /// Like `resolve`, for `--sleep`: every target must be a preset that supports
 /// it. The machine running `wake` isn't skipped; see `sleep_order`.
-fn resolve_sleep(args: &[String]) -> Result<Vec<(&'static Preset, &'static Sleep)>, String> {
+fn resolve_sleep(args: &[String]) -> Result<Vec<SleepTarget>, String> {
     let supported: Vec<_> = PRESETS
         .iter()
-        .filter(|p| p.sleep.is_some())
+        .filter(|p| p.ssh.is_some() && p.sleep.is_some())
         .map(|p| p.name)
         .collect();
     let supported = supported.join(", ");
@@ -204,7 +211,7 @@ fn resolve_sleep(args: &[String]) -> Result<Vec<(&'static Preset, &'static Sleep
         .into_iter()
         .map(|t| {
             presets::find(&t.name)
-                .and_then(|p| Some((p, p.sleep.as_ref()?)))
+                .and_then(|p| Some((p, p.ssh.as_ref()?, p.sleep.as_ref()?)))
                 .ok_or_else(|| {
                     format!(
                         "`{}` can't be put to sleep by wake (--sleep works with: {supported})",
@@ -281,6 +288,15 @@ fn secs(d: Duration) -> String {
     }
 }
 
+/// The formatted uptime, or details saying why it's missing (` · no uptime: …`).
+fn uptime_parts(read: Option<Result<Duration, String>>) -> (Option<String>, String) {
+    match read {
+        Some(Ok(d)) => (Some(uptime::format(d)), String::new()),
+        Some(Err(e)) => (None, format!(" · no uptime: {e}")),
+        None => (None, String::new()),
+    }
+}
+
 fn wake(cli: &Cli) -> Result<bool, String> {
     let (mut targets, skipped) = resolve(&cli.targets, &net::local_macs())?;
     if let Some(check) = cli.check {
@@ -323,14 +339,23 @@ fn wake_one(cli: &Cli, ui: &Ui, t: &Target) -> bool {
     if let (Some((addr, service)), false) = (t.check, cli.force) {
         let pb = ui.spinner(name, format!("checking {service} on {addr}"));
         let up = net::probe(addr, PRECHECK_TIMEOUT).is_ok();
+        let read = match t.ssh {
+            Some(ssh) if up && !ui.quiet => {
+                pb.set_message(format!("reading uptime · SSH {}@{}", ssh.user, ssh.host));
+                Some(uptime::remote("ssh", name, ssh))
+            }
+            _ => None,
+        };
         pb.finish_and_clear();
         if up {
+            let (up_for, why) = uptime_parts(read);
             ui.line(
                 style(UP).green(),
                 name,
                 format!(
-                    "already awake {}",
-                    style(format!("· {service} answered")).dim()
+                    "{} {}",
+                    up_for.map_or("already awake".into(), |u| format!("already awake, up {u}")),
+                    style(format!("· {service} answered{why}")).dim()
                 ),
             );
             return true;
@@ -476,13 +501,13 @@ fn sleep(cli: &Cli) -> Result<bool, String> {
     let targets = sleep_order(resolve_sleep(&cli.targets)?, &net::local_macs());
     let width = targets
         .iter()
-        .map(|(p, _, _)| p.name.len())
+        .map(|((p, _, _), _)| p.name.len())
         .max()
         .unwrap_or(0);
     let ui = Ui::new(cli.quiet, width);
     let mut ok = true;
-    for (p, s, me) in targets {
-        ok &= sleep_one(&ui, "ssh", p.name, s, cli.no_wait, me);
+    for ((p, ssh, s), me) in targets {
+        ok &= sleep_one(&ui, "ssh", p.name, ssh, s, cli.no_wait, me);
     }
     Ok(ok)
 }
@@ -490,22 +515,23 @@ fn sleep(cli: &Cli) -> Result<bool, String> {
 /// Flags the machine running `wake` and moves it last, so it doesn't sleep
 /// before the others' requests and checks are done.
 fn sleep_order(
-    targets: Vec<(&'static Preset, &'static Sleep)>,
+    targets: Vec<SleepTarget>,
     local: &std::collections::HashSet<[u8; 6]>,
-) -> Vec<(&'static Preset, &'static Sleep, bool)> {
+) -> Vec<(SleepTarget, bool)> {
     let mut targets: Vec<_> = targets
         .into_iter()
-        .map(|(p, s)| (p, s, p.macs.iter().any(|m| local.contains(m))))
+        .map(|t| (t, t.0.macs.iter().any(|m| local.contains(m))))
         .collect();
-    targets.sort_by_key(|(_, _, me)| *me);
+    targets.sort_by_key(|(_, me)| *me);
     targets
 }
 
 /// A machine can't watch itself go offline, so `this_machine` skips the checks.
 fn sleep_one(
     ui: &Ui,
-    ssh: &str,
+    program: &str,
     name: &str,
+    ssh: &Ssh,
     sleep: &Sleep,
     no_wait: bool,
     this_machine: bool,
@@ -518,14 +544,14 @@ fn sleep_one(
             sleep.mode.verb(),
             style(format!(
                 "· ssh {}@{}{}",
-                sleep.user,
-                sleep.host,
+                ssh.user,
+                ssh.host,
                 if this_machine { " · this machine" } else { "" }
             ))
             .dim()
         ),
     );
-    match request_sleep(ui, ssh, name, sleep, no_wait || this_machine) {
+    match request_sleep(ui, program, name, ssh, sleep, no_wait || this_machine) {
         Ok(msg) => {
             ui.line(style(OK).green(), name, msg);
             true
@@ -539,8 +565,9 @@ fn sleep_one(
 
 fn request_sleep(
     ui: &Ui,
-    ssh: &str,
+    program: &str,
     name: &str,
+    ssh: &Ssh,
     sleep: &Sleep,
     no_wait: bool,
 ) -> Result<String, String> {
@@ -553,13 +580,13 @@ fn request_sleep(
         None
     } else {
         // Local before remote, so a missing ssh isn't reported as a network problem.
-        ssh::installed(ssh).map_err(|e| request("not sent", Some(e)))?;
+        ssh::installed(program).map_err(|e| request("not sent", Some(e)))?;
         Some(
-            sleep_check::reachable_endpoint(sleep.host, sleep.port)
+            sleep_check::reachable_endpoint(ssh.host, ssh.port)
                 .map_err(|e| request("not sent", Some(e)))?,
         )
     };
-    match ssh::run(ssh, name, sleep, endpoint) {
+    match ssh::run(program, name, ssh, sleep.command, endpoint) {
         ssh::Outcome::Accepted => (),
         ssh::Outcome::NotSent(reason) => return Err(request("not sent", Some(reason))),
         ssh::Outcome::Failed(reason) => return Err(request("failed", reason)),
@@ -629,56 +656,94 @@ fn list() {
     );
 }
 
+/// One `wake status` line, printed once every machine has been checked.
+struct Row {
+    name: &'static str,
+    /// How long the check took to answer, or `None` if the machine is down.
+    latency: Option<Duration>,
+    uptime: Option<Duration>,
+    msg: String,
+}
+
+/// Longest uptime first, then machines that are up without one; the quicker
+/// answer breaks ties. Down machines stay in preset order at the end.
+fn sort_status(rows: &mut [Row]) {
+    rows.sort_by_key(|r| (r.latency.is_none(), Reverse(r.uptime), r.latency));
+}
+
 fn status(quiet: bool) -> bool {
     let local = net::local_macs();
     let width = PRESETS.iter().map(|p| p.name.len()).max().unwrap_or(0);
     let ui = Ui::new(quiet, width);
-    let up: Vec<bool> = thread::scope(|s| {
+    let mut rows: Vec<Row> = thread::scope(|s| {
         let handles: Vec<_> = PRESETS
             .iter()
             .map(|p| {
-                let ui = &ui;
-                let local = &local;
-                s.spawn(move || {
-                    let addr = SocketAddrV4::new(p.ip, p.check.0);
-                    if p.macs.iter().any(|m| local.contains(m)) {
-                        ui.line(style(UP).green(), p.name, style("this machine").magenta());
-                        return true;
-                    }
-                    let pb = ui.spinner(p.name, format!("checking {} on {addr}", p.check.1));
-                    let ok = net::probe(addr, Duration::from_secs(2)).is_ok();
-                    pb.finish_and_clear();
-                    if ok {
-                        ui.line(
-                            style(UP).green(),
-                            p.name,
-                            format!(
-                                "{} {}",
-                                style("up").green(),
-                                style(format!("· {} on {addr}", p.check.1)).dim()
-                            ),
-                        );
-                    } else {
-                        ui.line(
-                            style(DOWN).dim(),
-                            p.name,
-                            format!(
-                                "{} {}",
-                                style("down").dim(),
-                                style(format!("· no {} on {addr}", p.check.1)).dim()
-                            ),
-                        );
-                    }
-                    ok
-                })
+                let (ui, me) = (&ui, p.macs.iter().any(|m| local.contains(m)));
+                s.spawn(move || status_row(ui, p, me))
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or(false))
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    up.into_iter().all(|u| u)
+    sort_status(&mut rows);
+    for row in &rows {
+        let glyph = if row.latency.is_some() {
+            style(UP).green()
+        } else {
+            style(DOWN).dim()
+        };
+        ui.line(glyph, row.name, &row.msg);
+    }
+    rows.len() == PRESETS.len() && rows.iter().all(|r| r.latency.is_some())
+}
+
+fn status_row(ui: &Ui, p: &'static Preset, this_machine: bool) -> Row {
+    let (addr, service) = (SocketAddrV4::new(p.ip, p.check.0), p.check.1);
+    let pb = ui.spinner(p.name, format!("checking {service} on {addr}"));
+    let latency = if this_machine {
+        Some(Duration::ZERO)
+    } else {
+        let start = Instant::now();
+        net::probe(addr, Duration::from_secs(2))
+            .ok()
+            .map(|()| start.elapsed())
+    };
+    let read = match &p.ssh {
+        Some(ssh) if latency.is_some() && !ui.quiet => Some(if this_machine {
+            pb.set_message("reading uptime");
+            uptime::local(ssh.uptime)
+        } else {
+            pb.set_message(format!("reading uptime · SSH {}@{}", ssh.user, ssh.host));
+            uptime::remote("ssh", p.name, ssh)
+        }),
+        _ => None,
+    };
+    pb.finish_and_clear();
+    let uptime = read.as_ref().and_then(|r| r.as_ref().ok()).copied();
+    let (up_for, why) = uptime_parts(read);
+    let up = style(up_for.map_or("up".into(), |u| format!("up {u}"))).green();
+    let msg = match latency {
+        None => format!(
+            "{} {}",
+            style("down").dim(),
+            style(format!("· no {service} on {addr}")).dim()
+        ),
+        Some(_) if this_machine => format!(
+            "{up} {}{}",
+            style("· this machine").magenta(),
+            style(why).dim()
+        ),
+        Some(_) => format!(
+            "{up} {}",
+            style(format!("· {service} on {addr}{why}")).dim()
+        ),
+    };
+    Row {
+        name: p.name,
+        latency,
+        uptime,
+        msg,
+    }
 }
 
 fn main() -> ExitCode {
@@ -800,7 +865,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(
-            targets.iter().map(|(p, _)| p.name).collect::<Vec<_>>(),
+            targets.iter().map(|(p, _, _)| p.name).collect::<Vec<_>>(),
             ["jiji", "totoro"]
         );
         for (target, want) in [
@@ -826,9 +891,41 @@ mod tests {
         assert_eq!(
             order
                 .iter()
-                .map(|(p, _, me)| (p.name, *me))
+                .map(|((p, _, _), me)| (p.name, *me))
                 .collect::<Vec<_>>(),
             [("jiji", false), ("totoro", true)]
+        );
+    }
+
+    #[test]
+    fn status_puts_the_longest_uptime_first_and_down_machines_last() {
+        let row = |name, latency: Option<u64>, uptime: Option<u64>| Row {
+            name,
+            latency: latency.map(Duration::from_millis),
+            uptime: uptime.map(|h| Duration::from_secs(h * 3_600)),
+            msg: String::new(),
+        };
+        let mut rows = [
+            row("down-a", None, None),
+            row("no-uptime", Some(1), None),
+            row("this-machine", Some(0), Some(3)),
+            row("down-b", None, None),
+            row("slow-and-old", Some(40), Some(240)),
+            row("tie-slow", Some(9), Some(3)),
+            row("no-uptime-slow", Some(30), None),
+        ];
+        sort_status(&mut rows);
+        assert_eq!(
+            rows.map(|r| r.name),
+            [
+                "slow-and-old",
+                "this-machine",
+                "tie-slow",
+                "no-uptime",
+                "no-uptime-slow",
+                "down-a",
+                "down-b",
+            ]
         );
     }
 
@@ -852,10 +949,11 @@ mod tests {
     fn no_wait_sleep_names_only_the_dispatch_outcome() {
         let ui = Ui::new(true, 4);
         let jiji = presets::find("jiji").unwrap();
+        let sleep = jiji.sleep.as_ref().unwrap();
         // -W bypasses both the baseline and the observation.
-        let unreachable = Sleep {
+        let unreachable = Ssh {
             host: "jiji.invalid",
-            ..*jiji.sleep.as_ref().unwrap()
+            ..*jiji.ssh.as_ref().unwrap()
         };
         let lost = fake_ssh("255", "echo 'ssh: connection lost' >&2; exit 255");
         let denied = fake_ssh(
@@ -889,7 +987,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                request_sleep(&ui, ssh, "jiji", &unreachable, true),
+                request_sleep(&ui, ssh, "jiji", &unreachable, sleep, true),
                 want.map(String::from).map_err(String::from),
                 "{ssh}"
             );
@@ -903,17 +1001,18 @@ mod tests {
     #[test]
     fn verified_sleep_reports_a_missing_ssh_before_the_network() {
         let ui = Ui::new(true, 4);
-        let jiji = presets::find("jiji").unwrap().sleep.as_ref().unwrap();
-        let unreachable = Sleep {
+        let jiji = presets::find("jiji").unwrap();
+        let sleep = jiji.sleep.as_ref().unwrap();
+        let unreachable = Ssh {
             host: "jiji.invalid",
-            ..*jiji
+            ..*jiji.ssh.as_ref().unwrap()
         };
         assert_eq!(
-            request_sleep(&ui, "/nonexistent/ssh", "jiji", &unreachable, false).unwrap_err(),
+            request_sleep(&ui, "/nonexistent/ssh", "jiji", &unreachable, sleep, false).unwrap_err(),
             "sleep request not sent · ssh isn't installed (install an OpenSSH client)"
         );
         assert_eq!(
-            request_sleep(&ui, "true", "jiji", &unreachable, false).unwrap_err(),
+            request_sleep(&ui, "true", "jiji", &unreachable, sleep, false).unwrap_err(),
             "sleep request not sent · can't resolve jiji.invalid"
         );
     }
@@ -934,6 +1033,7 @@ mod tests {
                 &ui,
                 record.to_str().unwrap(),
                 preset.name,
+                preset.ssh.as_ref().unwrap(),
                 sleep,
                 true,
                 false,
@@ -961,25 +1061,27 @@ mod tests {
 
         let ui = Ui::new(true, 4);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let sleep = Sleep {
+        let jiji = presets::find("jiji").unwrap();
+        let sleep = jiji.sleep.as_ref().unwrap();
+        let ssh = Ssh {
             host: "127.0.0.1",
             port: listener.local_addr().unwrap().port(),
-            ..*presets::find("jiji").unwrap().sleep.as_ref().unwrap()
+            ..*jiji.ssh.as_ref().unwrap()
         };
-        let port = sleep.port;
+        let port = ssh.port;
         let command = ssh::command_line(sleep.command);
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("args");
         let run = |status| {
-            let ssh = fake_ssh(
+            let program = fake_ssh(
                 "verify",
                 &format!(
                     "printf '%s\\n' \"$@\" >> '{}'; exit {status}",
                     log.display()
                 ),
             );
-            let result = request_sleep(&ui, ssh.to_str().unwrap(), "jiji", &sleep, false);
-            std::fs::remove_file(ssh).unwrap();
+            let result = request_sleep(&ui, program.to_str().unwrap(), "jiji", &ssh, sleep, false);
+            std::fs::remove_file(program).unwrap();
             result.unwrap_err()
         };
         for (status, error) in [
@@ -1006,17 +1108,25 @@ mod tests {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let sleep = Sleep {
+        let jiji = presets::find("jiji").unwrap();
+        let ssh = Ssh {
             host: "127.0.0.1",
             port: listener.local_addr().unwrap().port(),
-            ..*presets::find("jiji").unwrap().sleep.as_ref().unwrap()
+            ..*jiji.ssh.as_ref().unwrap()
         };
         // Answer the baseline and one post-dispatch probe before going offline.
         let server = thread::spawn(move || {
             listener.accept().unwrap();
             listener.accept().unwrap();
         });
-        let result = request_sleep(&Ui::new(true, 4), "true", "jiji", &sleep, false);
+        let result = request_sleep(
+            &Ui::new(true, 4),
+            "true",
+            "jiji",
+            &ssh,
+            jiji.sleep.as_ref().unwrap(),
+            false,
+        );
         assert_eq!(
             result.unwrap(),
             "SSH stayed unreachable for 5s · consistent with sleep"

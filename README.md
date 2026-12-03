@@ -21,7 +21,7 @@ wake jiji --sleep        ask Steam to sleep, then check whether SSH stays offlin
 wake jiji --sleep -W     ask Steam to sleep without checking afterwards
 wake totoro --sleep      hibernate Totoro, then check whether SSH stays offline
 wake all                 wake every machine except this one
-wake status              show which machines are up
+wake status              show which machines are up, longest uptime first
 wake list                show the presets
 wake self-update         update to the latest release (--check to only look)
 ```
@@ -30,8 +30,9 @@ For a MAC address with no preset, `wake` only waits if you provide
 `--check IP:PORT`.
 
 `wake` checks each machine's service port first and skips machines that
-already answer (`--force` sends anyway). The machine running `wake` is always
-skipped, so `wake all` works the same from every machine.
+already answer (`--force` sends anyway), showing how long they've been up
+([Uptime](#uptime)). The machine running `wake` is always skipped, so
+`wake all` works the same from every machine.
 
 Each send is a burst of three magic packets, 50 ms apart, for every MAC of
 the target. While waiting for its service check, `wake` repeats that burst
@@ -76,6 +77,41 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
   when using `wake all`. `wake jiji --sleep` asks Steam to put it back to sleep
   ([Sleep](#sleep)).
 
+## Uptime
+
+For a machine that's up, `wake status` and `wake <TARGET>` read how long it
+has been running since it booted. `wake status` waits for every machine, then
+lists the longest uptime first, then machines that are up but whose uptime
+couldn't be read (quickest answer to the service check first), then machines
+that are down.
+
+```console
+$ wake status
+● no-face  up 10d 4h · SSH on 192.168.50.80:22
+● totoro   up 3d 3h · this machine
+● calcifer up 3d 2h · SSH on 192.168.50.100:28
+○ jiji     down · no SSH on 192.168.50.9:22
+$ wake calcifer
+● calcifer already awake, up 3d 2h · SSH answered
+```
+
+`wake` reads it over [SSH](#ssh), or directly on the machine running `wake`:
+
+| Machine | Command |
+|---|---|
+| `totoro` | Windows PowerShell: `Win32_OperatingSystem.LastBootUpTime` |
+| `no-face` | `sysctl -n kern.boottime` |
+| `calcifer`, `jiji` | `/proc/uptime` |
+
+Time asleep counts: Linux and macOS keep counting through sleep, and Windows
+keeps its boot time through sleep, hibernation and Fast Startup, so a Totoro
+woken from `wake totoro --sleep` keeps counting from its last full boot.
+
+The read is best effort and never changes the exit code. It never prompts for
+a password or passphrase and gives up after 3 seconds; on failure the line
+says why, for example `no uptime: this machine's SSH key isn't authorized for
+dantebarbieri@no-face.home.arpa`. `-q` skips it.
+
 ## Sleep
 
 `--sleep` asks a machine to power down over SSH, then checks that SSH goes
@@ -87,6 +123,10 @@ $ wake jiji --sleep
 ➜ jiji asking it to sleep · ssh deck@jiji.home.arpa
 ✔ jiji SSH stayed unreachable for 5s · consistent with sleep
 ```
+
+Only presets with a sleep command accept `--sleep` (`totoro` and `jiji`, by
+name, alias, or MAC); other presets, `all`, and other MAC addresses are
+rejected, as are `-w`, `--force`, `--check`, `--broadcast` and `--port`.
 
 ### Jiji
 
@@ -157,28 +197,26 @@ Errors are one line, with ssh's own output summarized, for example:
 ✘ jiji sleep request failed · Steam is not running or ready for deck
 ```
 
-### SSH
+## SSH
 
-It works from any machine with `wake` and an OpenSSH client, including
-Windows, at home or over Tailscale: ssh connects to `<name>.home.arpa`, which
-resolves to the LAN address at home and to the Tailscale address on the
-tailnet. The preset's LAN IP is never used for `--sleep`, and it doesn't need
-a `Host` entry in `~/.ssh/config` or a known_hosts entry. `wake` ships each
-machine's ED25519 host key and tells ssh to trust only that key, so a
-reinstalled machine fails until its key in [`src/presets.rs`](src/presets.rs)
-is updated:
+`--sleep` and uptime use SSH. They work from any machine with `wake` and an
+OpenSSH client, including Windows, at home or over Tailscale: ssh connects to
+`<name>.home.arpa`, which resolves to the LAN address at home and to the
+Tailscale address on the tailnet. The preset's LAN IP is never used for SSH,
+and it doesn't need a `Host` entry in `~/.ssh/config` or a known_hosts entry.
+`wake` ships each machine's ED25519 host key and tells ssh to trust only that
+key, so a reinstalled machine fails until its key in
+[`src/presets.rs`](src/presets.rs) is updated:
 
-| Preset | User | Host key |
-|---|---|---|
-| `jiji` | `deck` | `SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI` |
-| `totoro` | `Dante` | `SHA256:lXXYWYmOKqyWoa9z2pkMSC3WUcQ6vD41MPNV8aTnnbg` |
+| Preset | User | Port | Host key |
+|---|---|---|---|
+| `totoro` | `Dante` | 22 | `SHA256:lXXYWYmOKqyWoa9z2pkMSC3WUcQ6vD41MPNV8aTnnbg` |
+| `no-face` | `dantebarbieri` | 22 | `SHA256:JwXs0y3HzCuH8G5kJkC5lsNbZyORnaZQWadotbaitAc` |
+| `calcifer` | `danteb` | 28 | `SHA256:OUEKGfTPL8kfxQSZSgm75FBgiy/gboj4KqiA7SgbUVA` |
+| `jiji` | `deck` | 22 | `SHA256:gkvtZVX3mJDzVUp63pQ7P40aqVpBnC/7ZS5rRwOcUfI` |
 
 ssh still uses your keys and agent, but only public-key authentication: a
 machine whose key isn't authorized fails instead of asking for a password.
-
-Only presets with a sleep command accept `--sleep` (`totoro` and `jiji`, by
-name, alias, or MAC); other presets, `all`, and other MAC addresses are
-rejected, as are `-w`, `--force`, `--check`, `--broadcast` and `--port`.
 
 ## Install
 

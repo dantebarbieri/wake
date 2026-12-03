@@ -1,14 +1,15 @@
-//! Runs a preset's sleep command over SSH, trusting only its pinned host key,
+//! Runs a preset's commands over SSH, trusting only its pinned host key,
 //! so it works from any machine without an SSH alias or known_hosts entry.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::presets::{Remote, Sleep};
+use crate::presets::{Remote, Ssh};
 
 /// A known_hosts file holding only the pinned key; removed on drop.
 struct KnownHosts(PathBuf);
@@ -73,29 +74,131 @@ fn spawn_error(e: io::Error) -> String {
 
 /// Runs the preset command without a remote terminal or stdin, capturing ssh's
 /// output so only a brief reason is shown.
-pub fn run(program: &str, alias: &str, sleep: &Sleep, endpoint: Option<SocketAddr>) -> Outcome {
-    let known_hosts = match KnownHosts::new(alias, sleep.host_key) {
+pub fn run(
+    program: &str,
+    alias: &str,
+    ssh: &Ssh,
+    command: Remote,
+    endpoint: Option<SocketAddr>,
+) -> Outcome {
+    let known_hosts = match KnownHosts::new(alias, ssh.host_key) {
         Ok(known_hosts) => known_hosts,
         Err(e) => {
             return Outcome::NotSent(format!("couldn't write a temporary known_hosts file: {e}"))
         }
     };
     match Command::new(program)
-        .args(args(alias, sleep, &known_hosts.0, endpoint))
+        .args(args(alias, ssh, command, &known_hosts.0, endpoint))
         .output()
     {
         Ok(out) => outcome(
             out.status.code(),
             &String::from_utf8_lossy(&out.stderr),
-            sleep,
-            endpoint.map_or(sleep.port, |addr| addr.port()),
+            ssh,
+            endpoint.map_or(ssh.port, |addr| addr.port()),
         ),
         Err(e) => Outcome::NotSent(spawn_error(e)),
     }
 }
 
+/// Like `run`, but never prompts and gives up after `timeout`; returns the
+/// command's stdout, or a brief reason.
+pub fn capture(
+    program: &str,
+    alias: &str,
+    ssh: &Ssh,
+    command: Remote,
+    timeout: Duration,
+) -> Result<String, String> {
+    let known_hosts = KnownHosts::new(alias, ssh.host_key)
+        .map_err(|e| format!("couldn't write a temporary known_hosts file: {e}"))?;
+    let mut args = args(alias, ssh, command, &known_hosts.0, None);
+    // No one can answer a passphrase prompt under the spinners.
+    args.splice(..0, ["-o".to_string(), "BatchMode=yes".into()]);
+    let out = output_within(Command::new(program).args(args), timeout)
+        .map_err(spawn_error)?
+        .ok_or("timed out")?;
+    match outcome(
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stderr),
+        ssh,
+        ssh.port,
+    ) {
+        Outcome::Accepted => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Outcome::NotSent(reason) => Err(reason),
+        Outcome::Failed(reason) => Err(reason.unwrap_or_else(|| "the command failed".into())),
+        Outcome::Unconfirmed(reason) => Err(reason.unwrap_or_else(|| "ssh failed".into())),
+    }
+}
+
+/// The same command, run on this machine without SSH.
+pub fn local(remote: Remote) -> Command {
+    match remote {
+        Remote::Shell(command) => {
+            let mut c = Command::new("sh");
+            c.args(["-c", command]);
+            c
+        }
+        Remote::PowerShell(script) => {
+            let mut c = Command::new("powershell");
+            c.args(powershell_args(script));
+            c
+        }
+    }
+}
+
+/// Runs `command` without stdin and collects its output, or kills it and
+/// returns `None` once `timeout` passes.
+pub fn output_within(command: &mut Command, timeout: Duration) -> io::Result<Option<Output>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Read both pipes as they fill, so a chatty command can't block on a full pipe.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill(child);
+            // Don't join the readers: a grandchild may still hold the pipes open.
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let join = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
+        reader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("reader panicked")))
+    };
+    Ok(Some(Output {
+        status,
+        stdout: join(stdout)?,
+        stderr: join(stderr)?,
+    }))
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    })
+}
+
+fn kill(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Exit status 255 is ssh's own failure, unless the remote command chose it.
-fn outcome(code: Option<i32>, stderr: &str, sleep: &Sleep, port: u16) -> Outcome {
+fn outcome(code: Option<i32>, stderr: &str, ssh: &Ssh, port: u16) -> Outcome {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -110,13 +213,13 @@ fn outcome(code: Option<i32>, stderr: &str, sleep: &Sleep, port: u16) -> Outcome
             .iter()
             .any(|l| l.to_ascii_lowercase().contains(needle))
     };
-    let host = sleep.host;
+    let host = ssh.host;
     match code {
         Some(0) => Outcome::Accepted,
         Some(255) if says("permission denied") || says("too many authentication failures") => {
             Outcome::NotSent(format!(
                 "this machine's SSH key isn't authorized for {}@{host}",
-                sleep.user
+                ssh.user
             ))
         }
         Some(255)
@@ -151,16 +254,22 @@ pub fn command_line(remote: Remote) -> String {
     match remote {
         Remote::Shell(command) => command.to_string(),
         // An encoded command is plain base64 to cmd, PowerShell and pwsh alike.
-        Remote::PowerShell(script) => format!(
-            "powershell -NoProfile -NonInteractive -EncodedCommand {}",
-            base64(
-                &script
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes)
-                    .collect::<Vec<_>>()
-            )
-        ),
+        Remote::PowerShell(script) => format!("powershell {}", powershell_args(script).join(" ")),
     }
+}
+
+fn powershell_args(script: &str) -> [String; 4] {
+    [
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-EncodedCommand".into(),
+        base64(
+            &script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
+    ]
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -186,7 +295,8 @@ fn base64(bytes: &[u8]) -> String {
 /// connections even if the machine sleeps before ssh receives an exit status.
 fn args(
     alias: &str,
-    sleep: &Sleep,
+    ssh: &Ssh,
+    command: Remote,
     known_hosts: &Path,
     endpoint: Option<SocketAddr>,
 ) -> Vec<String> {
@@ -196,8 +306,8 @@ fn args(
     }
     // Quoted: ssh splits these options on whitespace.
     let path = format!("\"{path}\"");
-    let port = endpoint.map_or(sleep.port, |addr| addr.port());
-    let mut args: Vec<String> = ["-T", "-l", sleep.user, "-p", &port.to_string()]
+    let port = endpoint.map_or(ssh.port, |addr| addr.port());
+    let mut args: Vec<String> = ["-T", "-l", ssh.user, "-p", &port.to_string()]
         .map(String::from)
         .to_vec();
     if let Some(addr) = endpoint {
@@ -231,27 +341,26 @@ fn args(
     ] {
         args.extend(["-o".to_string(), option]);
     }
-    args.extend([sleep.host.to_string(), command_line(sleep.command)]);
+    args.extend([ssh.host.to_string(), command_line(command)]);
     args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presets::Mode;
 
-    const SLEEP: Sleep = Sleep {
+    const SSH: Ssh = Ssh {
         host: "jiji.home.arpa",
         user: "deck",
         port: 22,
         host_key: "ssh-ed25519 AAAA",
-        mode: Mode::Sleep,
-        command: Remote::Shell("example-command"),
+        uptime: Remote::Shell("uptime-command"),
     };
+    const COMMAND: Remote = Remote::Shell("example-command");
 
     #[test]
     fn pins_the_host_key_in_a_temporary_file() {
-        let known_hosts = KnownHosts::new("jiji", SLEEP.host_key).unwrap();
+        let known_hosts = KnownHosts::new("jiji", SSH.host_key).unwrap();
         let path = known_hosts.0.clone();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -264,7 +373,7 @@ mod tests {
     #[test]
     fn connects_without_a_tty_and_with_only_the_pinned_key() {
         let file = Path::new("/tmp/my dir/known_hosts");
-        let args = args("jiji", &SLEEP, file, None);
+        let args = args("jiji", &SSH, COMMAND, file, None);
         let quoted = "\"/tmp/my dir/known_hosts\"";
         assert_eq!(args[..5], ["-T", "-l", "deck", "-p", "22"]);
         assert_eq!(
@@ -295,7 +404,8 @@ mod tests {
         ] {
             let args = args(
                 "jiji",
-                &SLEEP,
+                &SSH,
+                COMMAND,
                 Path::new("known_hosts"),
                 Some(addr.parse().unwrap()),
             );
@@ -363,8 +473,39 @@ mod tests {
             ),
             (None, "", Outcome::Unconfirmed(None)),
         ] {
-            assert_eq!(outcome(code, stderr, &SLEEP, 2222), want, "{stderr}");
+            assert_eq!(outcome(code, stderr, &SSH, 2222), want, "{stderr}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_never_prompts_and_gives_up_at_the_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let batch = fake(
+            "batch",
+            r#"[ "$1 $2" = "-o BatchMode=yes" ] || exit 9
+for last; do :; done
+[ "$last" = uptime-command ] && echo 42"#,
+        );
+        assert_eq!(
+            capture(&batch, "jiji", &SSH, SSH.uptime, Duration::from_secs(5)),
+            Ok("42\n".into())
+        );
+        let hang = fake("hang", "sleep 10");
+        let start = Instant::now();
+        assert_eq!(
+            capture(&hang, "jiji", &SSH, SSH.uptime, Duration::from_millis(300)),
+            Err("timed out".into())
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
