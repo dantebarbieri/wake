@@ -659,6 +659,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// Runs `request` for Jiji's sleep command against `ssh`, the way the
     /// `wake` tool does: prompts allowed and no LAN fallback.
     fn request_sleep(program: &str, ssh: &Ssh, verify: bool) -> Result<bool, SleepError> {
@@ -681,6 +682,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn jiji_ssh(host: &'static str, port: u16) -> Ssh {
         Ssh {
             host,
