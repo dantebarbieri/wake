@@ -307,6 +307,7 @@ fn wake_one(cli: &Cli, ui: &Ui, t: &WakeTarget) -> bool {
         force: cli.force,
         precheck_timeout: PRECHECK_TIMEOUT,
         ipmi: Ipmi::FromEnv,
+        ipmi_privilege: None,
         wait: (!cli.no_wait).then_some(cli.wait),
         uptime: !ui.quiet,
         ssh: cli_ssh(),

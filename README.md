@@ -71,7 +71,9 @@ The presets live in [`src/presets.rs`](src/presets.rs). `pc`, `dante-pc`, and
   bond's shared MAC is gone when the OS is off. If `WAKE_IPMI_USER` and
   `IPMI_PASSWORD` are set and `ipmitool` is installed, `wake calcifer` also
   asks its BMC (`192.168.50.50`) for `chassis power on`, which works even when
-  Wake-on-LAN doesn't.
+  Wake-on-LAN doesn't. It requests an OPERATOR session, which is all that
+  needs (an Operator-level BMC account is enough); set `WAKE_IPMI_PRIVILEGE`
+  (`USER`, `OPERATOR` or `ADMINISTRATOR`) to ask for another level.
 - **jiji** wakes from sleep over Wi-Fi; wake from shutdown hasn't been
   verified. Waking it can also turn on the TV through HDMI-CEC, including
   when using `wake all`. `wake jiji --sleep` asks Steam to put it back to sleep
@@ -227,7 +229,7 @@ library that only depends on `mac_address`:
 
 ```toml
 [dependencies]
-wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.0", default-features = false }
+wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.1", default-features = false }
 ```
 
 | API | Does |

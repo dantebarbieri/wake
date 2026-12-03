@@ -38,6 +38,54 @@ impl fmt::Debug for Ipmi {
     }
 }
 
+/// The IPMI privilege level `wake` asks the BMC for (`ipmitool -L`).
+/// `chassis power on` needs [`Operator`](IpmiPrivilege::Operator), which
+/// also works for administrator accounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum IpmiPrivilege {
+    Callback,
+    User,
+    #[default]
+    Operator,
+    Administrator,
+}
+
+impl IpmiPrivilege {
+    /// The name `ipmitool -L` takes, like `OPERATOR`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IpmiPrivilege::Callback => "CALLBACK",
+            IpmiPrivilege::User => "USER",
+            IpmiPrivilege::Operator => "OPERATOR",
+            IpmiPrivilege::Administrator => "ADMINISTRATOR",
+        }
+    }
+}
+
+impl fmt::Display for IpmiPrivilege {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for IpmiPrivilege {
+    type Err = String;
+
+    /// Parses a level case-insensitively; `ADMIN` means `ADMINISTRATOR`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "CALLBACK" => Ok(IpmiPrivilege::Callback),
+            "USER" => Ok(IpmiPrivilege::User),
+            "OPERATOR" => Ok(IpmiPrivilege::Operator),
+            "ADMINISTRATOR" | "ADMIN" => Ok(IpmiPrivilege::Administrator),
+            _ => Err(format!(
+                "unknown IPMI privilege `{s}` (use CALLBACK, USER, OPERATOR or ADMINISTRATOR)"
+            )),
+        }
+    }
+}
+
 /// How [`wake`] wakes a machine. The defaults match `wake <name> -W`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WakeOptions {
@@ -49,6 +97,9 @@ pub struct WakeOptions {
     /// How long to check whether it's already awake; 800 ms by default.
     pub precheck_timeout: Duration,
     pub ipmi: Ipmi,
+    /// The privilege level to request from the BMC. `None`, the default, uses
+    /// `WAKE_IPMI_PRIVILEGE` if set, else [`IpmiPrivilege::Operator`].
+    pub ipmi_privilege: Option<IpmiPrivilege>,
     /// Wait this long for the machine to answer, resending the magic packet
     /// every two seconds. `None`, the default, returns once it's sent.
     pub wait: Option<Duration>,
@@ -66,6 +117,7 @@ impl Default for WakeOptions {
             force: false,
             precheck_timeout: Duration::from_millis(800),
             ipmi: Ipmi::default(),
+            ipmi_privilege: None,
             wait: None,
             uptime: false,
             ssh: SshConfig::default(),
@@ -267,7 +319,7 @@ pub fn wake_with(
     progress(WakeEvent::Sent { dest });
     let ipmi = match target.bmc {
         Some(bmc) => {
-            let outcome = ipmi_power_on(bmc, &options.ipmi, &mut progress);
+            let outcome = ipmi_power_on(bmc, &options.ipmi, options.ipmi_privilege, &mut progress);
             progress(WakeEvent::Ipmi(outcome.clone()));
             outcome
         }
@@ -305,7 +357,48 @@ pub fn wake_with(
     })
 }
 
-fn ipmi_power_on(bmc: Ipv4Addr, ipmi: &Ipmi, progress: &mut impl FnMut(WakeEvent)) -> IpmiOutcome {
+/// `privilege`, else `WAKE_IPMI_PRIVILEGE` (`env`), else Operator.
+fn ipmi_privilege(
+    privilege: Option<IpmiPrivilege>,
+    env: Option<std::ffi::OsString>,
+) -> Result<IpmiPrivilege, String> {
+    match (privilege, env) {
+        (Some(p), _) => Ok(p),
+        (None, Some(v)) => v
+            .to_str()
+            .ok_or_else(|| "WAKE_IPMI_PRIVILEGE isn't valid UTF-8".to_string())?
+            .parse()
+            .map_err(|e| format!("WAKE_IPMI_PRIVILEGE: {e}")),
+        (None, None) => Ok(IpmiPrivilege::default()),
+    }
+}
+
+fn ipmitool_args(bmc: Ipv4Addr, user: &str, privilege: IpmiPrivilege) -> Vec<String> {
+    // -E reads the password from IPMI_PASSWORD, keeping it off the command line.
+    [
+        "-I",
+        "lanplus",
+        "-H",
+        &bmc.to_string(),
+        "-U",
+        user,
+        "-E",
+        "-L",
+        privilege.as_str(),
+        "chassis",
+        "power",
+        "on",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn ipmi_power_on(
+    bmc: Ipv4Addr,
+    ipmi: &Ipmi,
+    privilege: Option<IpmiPrivilege>,
+    progress: &mut impl FnMut(WakeEvent),
+) -> IpmiOutcome {
     let (user, password) = match ipmi {
         Ipmi::Off => return IpmiOutcome::NotAttempted,
         Ipmi::FromEnv => {
@@ -319,21 +412,13 @@ fn ipmi_power_on(bmc: Ipv4Addr, ipmi: &Ipmi, progress: &mut impl FnMut(WakeEvent
         }
         Ipmi::Credentials { user, password } => (user.clone(), Some(password)),
     };
+    let privilege = match ipmi_privilege(privilege, std::env::var_os("WAKE_IPMI_PRIVILEGE")) {
+        Ok(p) => p,
+        Err(e) => return IpmiOutcome::Failed(e),
+    };
     progress(WakeEvent::RequestingIpmi { bmc });
     let mut command = Command::new("ipmitool");
-    // -E reads the password from IPMI_PASSWORD, keeping it off the command line.
-    command.args([
-        "-I",
-        "lanplus",
-        "-H",
-        &bmc.to_string(),
-        "-U",
-        &user,
-        "-E",
-        "chassis",
-        "power",
-        "on",
-    ]);
+    command.args(ipmitool_args(bmc, &user, privilege));
     if let Some(password) = password {
         command.env("IPMI_PASSWORD", password);
     }
@@ -560,6 +645,26 @@ mod tests {
                 format!("`{id}` can't be put to sleep by wake")
             );
         }
+    }
+
+    #[test]
+    fn ipmitool_asks_for_operator_unless_told_otherwise() {
+        let bmc = Ipv4Addr::new(192, 168, 50, 50);
+        let level = |p, env: Option<&str>| ipmi_privilege(p, env.map(Into::into));
+        assert_eq!(level(None, None), Ok(IpmiPrivilege::Operator));
+        assert_eq!(level(None, Some("admin")), Ok(IpmiPrivilege::Administrator));
+        assert_eq!(
+            level(Some(IpmiPrivilege::User), Some("ADMINISTRATOR")),
+            Ok(IpmiPrivilege::User)
+        );
+        assert!(level(None, Some("root"))
+            .unwrap_err()
+            .starts_with("WAKE_IPMI_PRIVILEGE: "));
+        let args = ipmitool_args(bmc, "wake", IpmiPrivilege::Operator);
+        assert_eq!(
+            args.join(" "),
+            "-I lanplus -H 192.168.50.50 -U wake -E -L OPERATOR chassis power on"
+        );
     }
 
     #[test]
