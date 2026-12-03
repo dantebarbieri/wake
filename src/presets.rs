@@ -106,13 +106,28 @@ pub enum Os {
     Linux,
 }
 
+/// What sort of machine a preset is, for choosing an icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Kind {
+    Desktop,
+    Mac,
+    Server,
+    /// A games console, such as a Steam Machine.
+    Console,
+    Other,
+}
+
 pub struct Preset {
     pub name: &'static str,
     /// The name people call it, capitalized.
     pub display_name: &'static str,
     pub os: Os,
+    pub kind: Kind,
     pub aliases: &'static [&'static str],
     pub description: &'static str,
+    /// A few words, without `description`'s caveats.
+    pub short_description: &'static str,
     pub macs: &'static [[u8; 6]],
     pub ip: Ipv4Addr,
     /// TCP port that answers once the machine is usable, and its name.
@@ -130,9 +145,11 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "totoro",
         display_name: "Totoro",
+        kind: Kind::Desktop,
         os: Os::Windows,
         aliases: &["pc", "dante-pc", "windows"],
         description: "Windows desktop (wired Ethernet must be plugged in)",
+        short_description: "Windows desktop",
         macs: &[[0x74, 0x56, 0x3c, 0xb4, 0xf5, 0x4e]],
         ip: Ipv4Addr::new(192, 168, 50, 180),
         check: (3389, "RDP"),
@@ -154,9 +171,11 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "no-face",
         display_name: "No-Face",
+        kind: Kind::Mac,
         os: Os::MacOs,
         aliases: &["noface", "studio", "ai-studio", "mac"],
         description: "Mac Studio (wakes from sleep, not from shutdown)",
+        short_description: "Mac Studio",
         macs: &[[0xbc, 0x89, 0xc1, 0xe2, 0x01, 0x2b]],
         ip: Ipv4Addr::new(192, 168, 50, 80),
         check: (22, "SSH"),
@@ -175,9 +194,11 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "calcifer",
         display_name: "Calcifer",
+        kind: Kind::Server,
         os: Os::Linux,
         aliases: &["server", "homeserver"],
         description: "Homeserver (both bonded NICs; IPMI if configured)",
+        short_description: "Home server",
         // enp66s0f1 (the bond's MAC) and enp66s0f0.
         macs: &[
             [0x9c, 0x6b, 0x00, 0x45, 0x2b, 0xc2],
@@ -200,9 +221,11 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         name: "jiji",
         display_name: "Jiji",
+        kind: Kind::Console,
         os: Os::Linux,
         aliases: &["steam", "steam-machine", "steamos"],
         description: "SteamOS Steam Machine (wakes from sleep over Wi-Fi)",
+        short_description: "Steam Machine",
         macs: &[[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]],
         ip: Ipv4Addr::new(192, 168, 50, 9),
         check: (22, "SSH"),

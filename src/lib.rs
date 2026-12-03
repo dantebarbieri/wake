@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.2.0", default-features = false }
+//! wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.3.0", default-features = false }
 //! ```
 //!
 //! The library never prints. Every call blocks, for up to the timeouts it
@@ -37,34 +37,37 @@
 //! known_hosts file or temporary directory. If a machine's SSH host name
 //! (`*.home.arpa`) doesn't resolve, the library connects to its LAN address
 //! instead, still checking the pinned key.
-
-#[doc(hidden)]
-pub mod net;
-#[doc(hidden)]
-pub mod presets;
-#[doc(hidden)]
-pub mod sleep_check;
-#[doc(hidden)]
-pub mod ssh;
-#[doc(hidden)]
-pub mod uptime;
+//!
+//! # Progress
+//!
+//! [`wake_with`], [`status_with`], [`status_all_with`] and [`sleep_with`] call
+//! a closure with each step ([`WakeEvent`], [`StatusEvent`], [`SleepEvent`]) as
+//! it happens, which is how the `wake` tool draws its spinners. [`WakeTarget`]
+//! wakes any MAC address, not just a known machine.
 
 mod machine;
+mod net;
 mod power;
+mod presets;
+mod sleep_check;
+mod ssh;
 mod status;
+mod uptime;
 
 use std::time::Duration;
 
 pub use machine::{find, machines, this_machine, Machine, Readiness, SshTarget};
-#[doc(hidden)]
-pub use power::{confirm_sleep, dispatch_sleep};
+pub use net::local_macs;
 pub use power::{
-    sleep, wake, Ipmi, IpmiOutcome, SleepError, SleepOptions, SleepReport, WakeError, WakeOptions,
-    WakeReport,
+    sleep, sleep_with, wake, wake_with, Ipmi, IpmiOutcome, SleepError, SleepEvent, SleepOptions,
+    SleepReport, WakeError, WakeEvent, WakeOptions, WakeReport, WakeTarget,
 };
-pub use presets::{format_mac, parse_mac, Mode as SleepMode, Os, LAN_BROADCAST, WOL_PORT};
+pub use presets::{format_mac, parse_mac, Kind, Mode as SleepMode, Os, LAN_BROADCAST, WOL_PORT};
 pub use ssh::SshConfig;
-pub use status::{sort_statuses, status, status_all, Status, StatusOptions};
+pub use status::{
+    sort_statuses, status, status_all, status_all_with, status_with, Status, StatusEvent,
+    StatusOptions,
+};
 pub use uptime::UptimeError;
 
 /// An uptime in its two largest units, like `3d 2h`, `5h 12m` or `42s`.
@@ -73,7 +76,6 @@ pub fn format_uptime(uptime: Duration) -> String {
 }
 
 /// Seconds to one decimal below ten, like `4.2s` or `31s`.
-#[doc(hidden)]
 pub fn format_secs(d: Duration) -> String {
     let s = d.as_secs_f64();
     if s < 10.0 {

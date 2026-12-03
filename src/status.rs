@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::machine::{machines, Machine};
-use crate::ssh::{self, SshConfig};
+use crate::machine::{machines, Machine, Readiness, SshTarget};
+use crate::ssh::SshConfig;
 use crate::uptime::{self, UptimeError};
 
 /// How [`status`] checks a machine.
@@ -50,58 +50,104 @@ impl Status {
     }
 }
 
+/// What [`status_with`] and [`status_all_with`] are doing, as it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StatusEvent {
+    /// Checking whether the readiness port answers (not sent for this machine).
+    Checking(Readiness),
+    /// The machine is up; reading its uptime over SSH, or locally (`None`)
+    /// for this machine.
+    ReadingUptime(Option<SshTarget>),
+    /// The check is done.
+    Checked(Status),
+}
+
 /// Checks one machine. Blocks for up to `probe_timeout` plus `uptime_timeout`.
 pub fn status(machine: Machine, options: &StatusOptions) -> Status {
-    check(machine, machine.is_this_machine(), options)
+    status_with(machine, options, |_| {})
+}
+
+/// Like [`status`], calling `progress` as the check goes.
+pub fn status_with(
+    machine: Machine,
+    options: &StatusOptions,
+    mut progress: impl FnMut(StatusEvent),
+) -> Status {
+    check(machine, machine.is_this_machine(), options, &mut progress)
 }
 
 /// Checks every machine at once and sorts them with [`sort_statuses`]. Blocks
 /// for about as long as the slowest machine.
 pub fn status_all(options: &StatusOptions) -> Vec<Status> {
+    status_all_with(options, |_, _| {})
+}
+
+/// Like [`status_all`], calling `progress` from each machine's thread as its
+/// check goes.
+pub fn status_all_with(
+    options: &StatusOptions,
+    progress: impl Fn(Machine, StatusEvent) + Sync,
+) -> Vec<Status> {
     let local = crate::net::local_macs();
-    let mut statuses = check_all(&local, options);
+    let mut statuses = check_all(&local, options, &progress);
     sort_statuses(&mut statuses);
     statuses
 }
 
-fn check_all(local: &HashSet<[u8; 6]>, options: &StatusOptions) -> Vec<Status> {
+fn check_all(
+    local: &HashSet<[u8; 6]>,
+    options: &StatusOptions,
+    progress: &(impl Fn(Machine, StatusEvent) + Sync),
+) -> Vec<Status> {
     thread::scope(|s| {
         let handles: Vec<_> = machines()
-            .map(|m| s.spawn(move || check(m, m.is_local(local), options)))
+            .map(|m| s.spawn(move || check(m, m.is_local(local), options, &mut |e| progress(m, e))))
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     })
 }
 
-fn check(machine: Machine, this_machine: bool, options: &StatusOptions) -> Status {
+fn check(
+    machine: Machine,
+    this_machine: bool,
+    options: &StatusOptions,
+    progress: &mut dyn FnMut(StatusEvent),
+) -> Status {
     let latency = if this_machine {
         Some(Duration::ZERO)
     } else {
+        let readiness = machine.readiness();
+        progress(StatusEvent::Checking(readiness));
         let start = Instant::now();
-        crate::net::probe(machine.readiness().addr, options.probe_timeout)
+        crate::net::probe(readiness.addr, options.probe_timeout)
             .ok()
             .map(|()| start.elapsed())
     };
     let uptime = match &machine.preset.ssh {
         Some(ssh) if latency.is_some() && options.uptime => Some(if this_machine {
+            progress(StatusEvent::ReadingUptime(None));
             uptime::local_within(ssh.uptime, options.uptime_timeout)
         } else {
+            progress(StatusEvent::ReadingUptime(machine.ssh()));
             uptime::remote_with(
                 &options.ssh,
                 machine.id(),
                 ssh,
-                ssh::fallback_endpoint(ssh, machine.ip()),
+                options.ssh.endpoint(ssh, machine.ip()),
                 options.uptime_timeout,
             )
         }),
         _ => None,
     };
-    Status {
+    let status = Status {
         machine,
         this_machine,
         latency,
         uptime,
-    }
+    };
+    progress(StatusEvent::Checked(status.clone()));
+    status
 }
 
 /// The `wake status` order: longest uptime first, then machines that are up
@@ -158,14 +204,25 @@ mod tests {
             uptime_timeout: Duration::from_secs(60),
             ..StatusOptions::default()
         };
-        let status = check(crate::find(id).unwrap(), true, &options);
+        let mut events = Vec::new();
+        let status = check(crate::find(id).unwrap(), true, &options, &mut |e| {
+            events.push(e)
+        });
         assert_eq!(status.latency, Some(Duration::ZERO));
+        assert_eq!(
+            events,
+            [
+                StatusEvent::ReadingUptime(None),
+                StatusEvent::Checked(status.clone())
+            ]
+        );
         assert!(status.uptime.unwrap().unwrap() > Duration::ZERO);
 
         let quiet = StatusOptions {
             uptime: false,
             ..options
         };
-        assert_eq!(check(crate::find(id).unwrap(), true, &quiet).uptime, None);
+        let status = check(crate::find(id).unwrap(), true, &quiet, &mut |_| {});
+        assert_eq!(status.uptime, None);
     }
 }
