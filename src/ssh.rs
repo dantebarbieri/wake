@@ -1,9 +1,11 @@
 //! Runs a preset's commands over SSH, trusting only its pinned host key,
 //! so it works from any machine without an SSH alias or known_hosts entry.
 
+use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -11,16 +13,102 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::presets::{Remote, Ssh};
 
-/// A known_hosts file holding only the pinned key; removed on drop.
-struct KnownHosts(PathBuf);
+/// How to run the OpenSSH client.
+///
+/// The defaults match the `wake` command line tool: the `ssh` on `PATH`, the
+/// user's usual SSH config and keys, and a temporary known_hosts file that
+/// trusts only the host key pinned in wake. A service account can point at
+/// its own key, config, known_hosts file or scratch directory instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshConfig {
+    /// The ssh program; `ssh` by default.
+    pub program: OsString,
+    /// Private key to offer (`-i`, with `IdentitiesOnly=yes`), instead of the
+    /// keys the SSH config and agent would offer.
+    pub identity_file: Option<PathBuf>,
+    /// SSH config file (`-F`), instead of `~/.ssh/config`.
+    pub config_file: Option<PathBuf>,
+    /// A known_hosts file to trust instead of the key pinned in wake. Hosts are
+    /// looked up by the machine's SSH host name without a port, such as
+    /// `calcifer.home.arpa`.
+    pub known_hosts_file: Option<PathBuf>,
+    /// Where to write the temporary pinned known_hosts file; the system's
+    /// temporary directory by default.
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        SshConfig {
+            program: "ssh".into(),
+            identity_file: None,
+            config_file: None,
+            known_hosts_file: None,
+            temp_dir: None,
+        }
+    }
+}
+
+impl SshConfig {
+    /// Runs `program` instead of `ssh`.
+    pub fn with_program(mut self, program: impl Into<OsString>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// Offers only this private key.
+    pub fn with_identity_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.identity_file = Some(path.into());
+        self
+    }
+
+    /// Reads this SSH config file instead of `~/.ssh/config`.
+    pub fn with_config_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_file = Some(path.into());
+        self
+    }
+
+    /// Trusts this known_hosts file instead of the key pinned in wake.
+    pub fn with_known_hosts_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.known_hosts_file = Some(path.into());
+        self
+    }
+
+    /// Writes the temporary pinned known_hosts file here.
+    pub fn with_temp_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(path.into());
+        self
+    }
+
+    fn known_hosts(&self, alias: &str, host_key: &str) -> io::Result<KnownHosts> {
+        match &self.known_hosts_file {
+            Some(path) => Ok(KnownHosts::Given(path.clone())),
+            None => KnownHosts::pinned(self.temp_dir.as_deref(), alias, host_key),
+        }
+    }
+}
+
+/// Where ssh looks up the host key.
+enum KnownHosts {
+    /// A temporary file holding only the pinned key; removed on drop.
+    Pinned(PathBuf),
+    /// The caller's file, looked up by host name.
+    Given(PathBuf),
+}
 
 impl KnownHosts {
+    #[cfg(test)]
     fn new(alias: &str, host_key: &str) -> io::Result<Self> {
+        Self::pinned(None, alias, host_key)
+    }
+
+    fn pinned(dir: Option<&Path>, alias: &str, host_key: &str) -> io::Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
+        let dir = dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let path = dir.join(format!(
             "wake-{alias}-known_hosts-{}-{nanos}",
             std::process::id()
         ));
@@ -28,16 +116,50 @@ impl KnownHosts {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let known_hosts = KnownHosts(path);
+        let known_hosts = KnownHosts::Pinned(path);
         writeln!(file, "{alias} {host_key}")?;
         Ok(known_hosts)
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            KnownHosts::Pinned(path) | KnownHosts::Given(path) => path,
+        }
     }
 }
 
 impl Drop for KnownHosts {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let KnownHosts::Pinned(path) = self {
+            let _ = fs::remove_file(path);
+        }
     }
+}
+
+/// Why `capture` returned no output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    TimedOut,
+    /// ssh or the command failed; a brief reason.
+    Failed(String),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CaptureError::TimedOut => f.write_str("timed out"),
+            CaptureError::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The preset's LAN address, when its SSH host name doesn't resolve (say, the
+/// DNS server is the machine that's down). `None` leaves resolution to ssh.
+pub fn fallback_endpoint(ssh: &Ssh, ip: Ipv4Addr) -> Option<SocketAddr> {
+    let resolves = (ssh.host, ssh.port)
+        .to_socket_addrs()
+        .is_ok_and(|mut addrs| addrs.next().is_some());
+    (!resolves).then(|| SocketAddrV4::new(ip, ssh.port).into())
 }
 
 /// What became of the request, with ssh's or the command's error in brief.
@@ -54,7 +176,7 @@ pub enum Outcome {
 }
 
 /// Checks that `program` starts, so a missing client is reported before network errors.
-pub fn installed(program: &str) -> Result<(), String> {
+pub fn installed(program: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
     Command::new(program)
         .arg("-V")
         .stdin(Stdio::null())
@@ -73,24 +195,26 @@ fn spawn_error(e: io::Error) -> String {
 }
 
 /// Runs the preset command without a remote terminal or stdin, capturing ssh's
-/// output so only a brief reason is shown.
+/// output so only a brief reason is shown. `batch` forbids passphrase prompts.
 pub fn run(
-    program: &str,
+    config: &SshConfig,
     alias: &str,
     ssh: &Ssh,
     command: Remote,
     endpoint: Option<SocketAddr>,
+    batch: bool,
 ) -> Outcome {
-    let known_hosts = match KnownHosts::new(alias, ssh.host_key) {
+    let known_hosts = match config.known_hosts(alias, ssh.host_key) {
         Ok(known_hosts) => known_hosts,
         Err(e) => {
             return Outcome::NotSent(format!("couldn't write a temporary known_hosts file: {e}"))
         }
     };
-    match Command::new(program)
-        .args(args(alias, ssh, command, &known_hosts.0, endpoint))
-        .output()
-    {
+    let mut args = args(alias, ssh, command, &known_hosts, endpoint, config);
+    if batch {
+        args.splice(..0, ["-o".to_string(), "BatchMode=yes".into()]);
+    }
+    match Command::new(&config.program).args(args).output() {
         Ok(out) => outcome(
             out.status.code(),
             &String::from_utf8_lossy(&out.stderr),
@@ -104,30 +228,35 @@ pub fn run(
 /// Like `run`, but never prompts and gives up after `timeout`; returns the
 /// command's stdout, or a brief reason.
 pub fn capture(
-    program: &str,
+    config: &SshConfig,
     alias: &str,
     ssh: &Ssh,
     command: Remote,
+    endpoint: Option<SocketAddr>,
     timeout: Duration,
-) -> Result<String, String> {
-    let known_hosts = KnownHosts::new(alias, ssh.host_key)
-        .map_err(|e| format!("couldn't write a temporary known_hosts file: {e}"))?;
-    let mut args = args(alias, ssh, command, &known_hosts.0, None);
+) -> Result<String, CaptureError> {
+    let failed = CaptureError::Failed;
+    let known_hosts = config
+        .known_hosts(alias, ssh.host_key)
+        .map_err(|e| failed(format!("couldn't write a temporary known_hosts file: {e}")))?;
+    let mut args = args(alias, ssh, command, &known_hosts, endpoint, config);
     // No one can answer a passphrase prompt under the spinners.
     args.splice(..0, ["-o".to_string(), "BatchMode=yes".into()]);
-    let out = output_within(Command::new(program).args(args), timeout)
-        .map_err(spawn_error)?
-        .ok_or("timed out")?;
+    let out = output_within(Command::new(&config.program).args(args), timeout)
+        .map_err(|e| failed(spawn_error(e)))?
+        .ok_or(CaptureError::TimedOut)?;
     match outcome(
         out.status.code(),
         &String::from_utf8_lossy(&out.stderr),
         ssh,
-        ssh.port,
+        endpoint.map_or(ssh.port, |addr| addr.port()),
     ) {
         Outcome::Accepted => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Outcome::NotSent(reason) => Err(reason),
-        Outcome::Failed(reason) => Err(reason.unwrap_or_else(|| "the command failed".into())),
-        Outcome::Unconfirmed(reason) => Err(reason.unwrap_or_else(|| "ssh failed".into())),
+        Outcome::NotSent(reason) => Err(failed(reason)),
+        Outcome::Failed(reason) => Err(failed(
+            reason.unwrap_or_else(|| "the command failed".into()),
+        )),
+        Outcome::Unconfirmed(reason) => Err(failed(reason.unwrap_or_else(|| "ssh failed".into()))),
     }
 }
 
@@ -297,10 +426,11 @@ fn args(
     alias: &str,
     ssh: &Ssh,
     command: Remote,
-    known_hosts: &Path,
+    known_hosts: &KnownHosts,
     endpoint: Option<SocketAddr>,
+    config: &SshConfig,
 ) -> Vec<String> {
-    let mut path = known_hosts.display().to_string();
+    let mut path = known_hosts.path().display().to_string();
     if cfg!(windows) {
         path = path.replace('\\', "/");
     }
@@ -335,11 +465,28 @@ fn args(
         "StrictHostKeyChecking=yes".into(),
         "UpdateHostKeys=no".into(),
         "CheckHostIP=no".into(),
-        format!("HostKeyAlias={alias}"),
+        format!(
+            "HostKeyAlias={}",
+            match known_hosts {
+                KnownHosts::Pinned(_) => alias,
+                KnownHosts::Given(_) => ssh.host,
+            }
+        ),
         format!("UserKnownHostsFile={path}"),
         format!("GlobalKnownHostsFile={path}"),
     ] {
         args.extend(["-o".to_string(), option]);
+    }
+    if let Some(file) = &config.config_file {
+        args.extend(["-F".to_string(), file.display().to_string()]);
+    }
+    if let Some(key) = &config.identity_file {
+        args.extend([
+            "-i".to_string(),
+            key.display().to_string(),
+            "-o".into(),
+            "IdentitiesOnly=yes".into(),
+        ]);
     }
     args.extend([ssh.host.to_string(), command_line(command)]);
     args
@@ -358,10 +505,15 @@ mod tests {
     };
     const COMMAND: Remote = Remote::Shell("example-command");
 
+    /// Treats `file` as the pinned file, without deleting it on drop.
+    fn pinned(file: &KnownHosts) -> KnownHosts {
+        KnownHosts::Pinned(file.path().to_path_buf())
+    }
+
     #[test]
     fn pins_the_host_key_in_a_temporary_file() {
         let known_hosts = KnownHosts::new("jiji", SSH.host_key).unwrap();
-        let path = known_hosts.0.clone();
+        let path = known_hosts.path().to_path_buf();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "jiji ssh-ed25519 AAAA\n"
@@ -372,8 +524,15 @@ mod tests {
 
     #[test]
     fn connects_without_a_tty_and_with_only_the_pinned_key() {
-        let file = Path::new("/tmp/my dir/known_hosts");
-        let args = args("jiji", &SSH, COMMAND, file, None);
+        let file = KnownHosts::Given("/tmp/my dir/known_hosts".into());
+        let args = args(
+            "jiji",
+            &SSH,
+            COMMAND,
+            &pinned(&file),
+            None,
+            &SshConfig::default(),
+        );
         let quoted = "\"/tmp/my dir/known_hosts\"";
         assert_eq!(args[..5], ["-T", "-l", "deck", "-p", "22"]);
         assert_eq!(
@@ -397,6 +556,51 @@ mod tests {
     }
 
     #[test]
+    fn service_accounts_can_choose_the_key_config_and_known_hosts() {
+        let config = SshConfig::default()
+            .with_identity_file("/srv/wake/id_ed25519")
+            .with_config_file("/dev/null")
+            .with_known_hosts_file("/srv/wake/known_hosts");
+        let known_hosts = config.known_hosts("jiji", SSH.host_key).unwrap();
+        let args = args("jiji", &SSH, COMMAND, &known_hosts, None, &config);
+        for pair in [
+            ["-i", "/srv/wake/id_ed25519"],
+            ["-o", "IdentitiesOnly=yes"],
+            ["-F", "/dev/null"],
+            // The caller's file lists hosts by name, not by wake's id.
+            ["-o", "HostKeyAlias=jiji.home.arpa"],
+            ["-o", "UserKnownHostsFile=\"/srv/wake/known_hosts\""],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = SshConfig::default()
+            .with_temp_dir(dir.path())
+            .known_hosts("jiji", SSH.host_key)
+            .unwrap();
+        assert_eq!(pinned.path().parent(), Some(dir.path()));
+    }
+
+    #[test]
+    fn falls_back_to_the_lan_address_only_when_the_name_does_not_resolve() {
+        let ip = Ipv4Addr::new(192, 0, 2, 9);
+        let resolves = Ssh {
+            host: "127.0.0.1",
+            ..SSH
+        };
+        assert_eq!(fallback_endpoint(&resolves, ip), None);
+        let unresolvable = Ssh {
+            host: "jiji.invalid",
+            ..SSH
+        };
+        assert_eq!(
+            fallback_endpoint(&unresolvable, ip),
+            Some("192.0.2.9:22".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn verified_dispatch_keeps_the_dns_config_name_but_pins_the_probed_peer() {
         for (addr, hostname) in [
             ("100.105.146.77:22", "Hostname=100.105.146.77"),
@@ -406,8 +610,9 @@ mod tests {
                 "jiji",
                 &SSH,
                 COMMAND,
-                Path::new("known_hosts"),
+                &pinned(&KnownHosts::Given("known_hosts".into())),
                 Some(addr.parse().unwrap()),
+                &SshConfig::default(),
             );
             assert!(args.windows(2).any(|w| w == ["-o", hostname]));
             assert!(args.windows(2).any(|w| w == ["-S", "none"]));
@@ -496,14 +701,28 @@ for last; do :; done
 [ "$last" = uptime-command ] && echo 42"#,
         );
         assert_eq!(
-            capture(&batch, "jiji", &SSH, SSH.uptime, Duration::from_secs(5)),
+            capture(
+                &SshConfig::default().with_program(&batch),
+                "jiji",
+                &SSH,
+                SSH.uptime,
+                None,
+                Duration::from_secs(5)
+            ),
             Ok("42\n".into())
         );
         let hang = fake("hang", "sleep 10");
         let start = Instant::now();
         assert_eq!(
-            capture(&hang, "jiji", &SSH, SSH.uptime, Duration::from_millis(300)),
-            Err("timed out".into())
+            capture(
+                &SshConfig::default().with_program(&hang),
+                "jiji",
+                &SSH,
+                SSH.uptime,
+                None,
+                Duration::from_millis(300)
+            ),
+            Err(CaptureError::TimedOut)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
     }

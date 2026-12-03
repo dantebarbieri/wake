@@ -218,6 +218,38 @@ key, so a reinstalled machine fails until its key in
 ssh still uses your keys and agent, but only public-key authentication: a
 machine whose key isn't authorized fails instead of asking for a password.
 
+## Library
+
+The crate is also a library, for other programs (like a web front end) that
+want to list, check, wake and sleep the same machines. The command line tool
+and its dependencies sit behind the default `cli` feature; turn it off for a
+library that only depends on `mac_address`:
+
+```toml
+[dependencies]
+wake = { git = "https://github.com/dantebarbieri/wake", tag = "v0.2.0", default-features = false }
+```
+
+| API | Does |
+|---|---|
+| `machines()`, `find(name)`, `this_machine()` | the presets as `Machine`s: `id`, `display_name`, `aliases`, `macs`, `ip`, `os`, `readiness`, `ssh`, `can_sleep`, `sleep_mode` |
+| `status(machine, &StatusOptions)`, `status_all(&StatusOptions)` | `Status` with `awake()`, `latency` and `uptime` (sorted like `wake status`) |
+| `wake(machine, &WakeOptions)` | magic packets, plus IPMI for calcifer, optionally waiting until it answers: `WakeReport` or `WakeError` |
+| `sleep(machine, &SleepOptions)` | the `--sleep` request, optionally verified: `SleepReport` or `SleepError` |
+
+The library never prints. Calls block, and every type is `Send + Sync`, so
+async callers can use `tokio::task::spawn_blocking`.
+
+Uptime and sleep use ssh like the tool does, but non-interactively
+(`BatchMode=yes`): the account running the library needs a passphrase-less key
+or agent authorized on each machine. `SshConfig` (in `StatusOptions::ssh` and
+`SleepOptions::ssh`) can choose the ssh program, an identity file, an SSH
+config file, a known_hosts file (listing hosts by their `.home.arpa` name,
+without a port) and the temporary directory. When a machine's `.home.arpa`
+name doesn't resolve, as when calcifer's DNS is down, the library connects to
+the preset's LAN IP instead and still checks the pinned host key. The tool
+keeps using the name only.
+
 ## Install
 
 | Machine | How | Updates |

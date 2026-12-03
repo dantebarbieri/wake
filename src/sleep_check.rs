@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,10 +10,22 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Establish a baseline before asking for sleep; never re-resolve during observation.
-pub fn reachable_endpoint(host: &str, port: u16) -> Result<SocketAddr, String> {
+/// If `host` doesn't resolve, tries `fallback` (the LAN address) instead.
+pub fn reachable_endpoint(
+    host: &str,
+    port: u16,
+    fallback: Option<Ipv4Addr>,
+) -> Result<SocketAddr, String> {
     let unresolved = || format!("can't resolve {host}");
+    let mut addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    if addrs.is_empty() {
+        addrs.push(SocketAddrV4::new(fallback.ok_or_else(unresolved)?, port).into());
+    }
     let mut last_error = unresolved();
-    for addr in (host, port).to_socket_addrs().map_err(|_| unresolved())? {
+    for addr in addrs {
         match probe(addr, Duration::from_secs(1)) {
             Ok(()) => return Ok(addr),
             Err(err) => last_error = format!("couldn't connect to {host}:{port} ({})", brief(&err)),
@@ -103,6 +115,20 @@ mod tests {
     use std::cell::Cell;
 
     const WINDOW: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn an_unresolvable_host_is_reached_at_its_fallback_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            reachable_endpoint("jiji.invalid", port, Some(Ipv4Addr::LOCALHOST)),
+            Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        );
+        assert_eq!(
+            reachable_endpoint("jiji.invalid", port, None),
+            Err("can't resolve jiji.invalid".into())
+        );
+    }
 
     fn trace(up: impl Fn(u64) -> bool) -> (Observation, Duration) {
         trace_in(WINDOW, up)

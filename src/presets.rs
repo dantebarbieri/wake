@@ -97,8 +97,20 @@ try {
 }
 "#;
 
+/// The operating system a preset runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Os {
+    Windows,
+    MacOs,
+    /// Including SteamOS.
+    Linux,
+}
+
 pub struct Preset {
     pub name: &'static str,
+    /// The name people call it, capitalized.
+    pub display_name: &'static str,
+    pub os: Os,
     pub aliases: &'static [&'static str],
     pub description: &'static str,
     pub macs: &'static [[u8; 6]],
@@ -117,6 +129,8 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "totoro",
+        display_name: "Totoro",
+        os: Os::Windows,
         aliases: &["pc", "dante-pc", "windows"],
         description: "Windows desktop (wired Ethernet must be plugged in)",
         macs: &[[0x74, 0x56, 0x3c, 0xb4, 0xf5, 0x4e]],
@@ -139,6 +153,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "no-face",
+        display_name: "No-Face",
+        os: Os::MacOs,
         aliases: &["noface", "studio", "ai-studio", "mac"],
         description: "Mac Studio (wakes from sleep, not from shutdown)",
         macs: &[[0xbc, 0x89, 0xc1, 0xe2, 0x01, 0x2b]],
@@ -158,6 +174,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "calcifer",
+        display_name: "Calcifer",
+        os: Os::Linux,
         aliases: &["server", "homeserver"],
         description: "Homeserver (both bonded NICs; IPMI if configured)",
         // enp66s0f1 (the bond's MAC) and enp66s0f0.
@@ -181,6 +199,8 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "jiji",
+        display_name: "Jiji",
+        os: Os::Linux,
         aliases: &["steam", "steam-machine", "steamos"],
         description: "SteamOS Steam Machine (wakes from sleep over Wi-Fi)",
         macs: &[[0x5c, 0xba, 0x75, 0xea, 0x85, 0x9b]],

@@ -1,9 +1,4 @@
-mod net;
-mod presets;
-mod sleep_check;
-mod ssh;
 mod update;
-mod uptime;
 
 use std::cmp::Reverse;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -16,7 +11,9 @@ use clap::{Parser, Subcommand};
 use console::{style, Emoji, StyledObject};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use presets::{format_mac, Preset, Sleep, Ssh, PRESETS};
+use wake::presets::{self, format_mac, Preset, Sleep, Ssh, PRESETS};
+use wake::uptime::{self, UptimeError};
+use wake::{format_secs as secs, net, SshConfig};
 
 const DEFAULT_WAIT_SECS: &str = "240";
 const PRECHECK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -279,17 +276,8 @@ impl Ui {
     }
 }
 
-fn secs(d: Duration) -> String {
-    let s = d.as_secs_f64();
-    if s < 10.0 {
-        format!("{s:.1}s")
-    } else {
-        format!("{s:.0}s")
-    }
-}
-
 /// The formatted uptime, or details saying why it's missing (` · no uptime: …`).
-fn uptime_parts(read: Option<Result<Duration, String>>) -> (Option<String>, String) {
+fn uptime_parts(read: Option<Result<Duration, UptimeError>>) -> (Option<String>, String) {
     match read {
         Some(Ok(d)) => (Some(uptime::format(d)), String::new()),
         Some(Err(e)) => (None, format!(" · no uptime: {e}")),
@@ -571,47 +559,19 @@ fn request_sleep(
     sleep: &Sleep,
     no_wait: bool,
 ) -> Result<String, String> {
-    let (verb, noun) = (sleep.mode.verb(), sleep.mode.noun());
-    let request = |what: &str, reason: Option<String>| match reason {
-        Some(reason) => format!("{verb} request {what} · {reason}"),
-        None => format!("{verb} request {what}"),
-    };
-    let endpoint = if no_wait {
-        None
-    } else {
-        // Local before remote, so a missing ssh isn't reported as a network problem.
-        ssh::installed(program).map_err(|e| request("not sent", Some(e)))?;
-        Some(
-            sleep_check::reachable_endpoint(ssh.host, ssh.port)
-                .map_err(|e| request("not sent", Some(e)))?,
-        )
-    };
-    match ssh::run(program, name, ssh, sleep.command, endpoint) {
-        ssh::Outcome::Accepted => (),
-        ssh::Outcome::NotSent(reason) => return Err(request("not sent", Some(reason))),
-        ssh::Outcome::Failed(reason) => return Err(request("failed", reason)),
-        // No remote exit status: later loss of connectivity cannot prove dispatch.
-        ssh::Outcome::Unconfirmed(reason) => return Err(request("unconfirmed", reason)),
-    }
+    let config = SshConfig::default().with_program(program);
+    let endpoint = wake::dispatch_sleep(&config, name, ssh, sleep, !no_wait, false, None)
+        .map_err(|e| e.to_string())?;
     let Some(addr) = endpoint else {
-        return Ok(request("accepted", None));
+        return Ok(format!("{} request accepted", sleep.mode.verb()));
     };
-    let window = sleep.mode.window();
+    let noun = sleep.mode.noun();
     let pb = ui.spinner(name, format!("checking for {noun} · SSH on {addr}"));
-    let observation = sleep_check::observe(addr, window);
+    let confirmed = wake::confirm_sleep(addr, sleep.mode);
     pb.finish_and_clear();
-    match observation {
-        sleep_check::Observation::SustainedLoss => Ok(format!(
-            "SSH stayed unreachable for 5s · consistent with {noun}"
-        )),
-        sleep_check::Observation::StillReachable => Err(format!(
-            "{noun} not confirmed · SSH still answers after {}",
-            secs(window)
-        )),
-        sleep_check::Observation::BriefLoss => Err(format!(
-            "{noun} not confirmed · SSH didn't stay unreachable for 5s"
-        )),
-    }
+    confirmed
+        .map(|()| format!("SSH stayed unreachable for 5s · consistent with {noun}"))
+        .map_err(|e| e.to_string())
 }
 
 fn list() {
@@ -780,6 +740,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use wake::ssh;
 
     fn names(args: &[&str], local: &[[u8; 6]]) -> (Vec<String>, Vec<String>) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();

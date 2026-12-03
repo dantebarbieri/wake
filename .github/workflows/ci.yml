@@ -24,6 +24,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # The library as wake-web uses it, without the CLI's dependencies.
+      - run: cargo clippy --lib --tests --no-default-features --locked -- -D warnings
+      - run: cargo test --lib --no-default-features --locked
 
   nix:
     runs-on: ubuntu-latest

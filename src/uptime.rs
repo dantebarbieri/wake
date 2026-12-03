@@ -1,47 +1,102 @@
 //! How long a machine has been up since it booted, read over SSH or, for the
 //! machine running `wake`, directly.
 
+use std::fmt;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::presets::{Remote, Ssh};
-use crate::ssh;
+use crate::ssh::{self, CaptureError, SshConfig};
 
 /// Enough for SSH and Windows PowerShell to start; `wake status` waits for the slowest machine.
-const TIMEOUT: Duration = Duration::from_secs(3);
+pub const TIMEOUT: Duration = Duration::from_secs(3);
 
-pub fn remote(program: &str, alias: &str, ssh: &Ssh) -> Result<Duration, String> {
-    parse(&ssh::capture(program, alias, ssh, ssh.uptime, TIMEOUT)?)
+/// Why a machine's uptime couldn't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UptimeError {
+    /// The command didn't finish in time.
+    TimedOut,
+    /// The command printed something other than whole seconds.
+    UnexpectedOutput,
+    /// ssh or the command failed; a brief reason, such as an unauthorized key.
+    Failed(String),
 }
 
-pub fn local(command: Remote) -> Result<Duration, String> {
+impl fmt::Display for UptimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UptimeError::TimedOut => f.write_str("timed out"),
+            UptimeError::UnexpectedOutput => f.write_str("unexpected output"),
+            UptimeError::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for UptimeError {}
+
+impl From<CaptureError> for UptimeError {
+    fn from(e: CaptureError) -> Self {
+        match e {
+            CaptureError::TimedOut => UptimeError::TimedOut,
+            CaptureError::Failed(reason) => UptimeError::Failed(reason),
+        }
+    }
+}
+
+pub fn remote(program: &str, alias: &str, ssh: &Ssh) -> Result<Duration, UptimeError> {
+    remote_with(
+        &SshConfig::default().with_program(program),
+        alias,
+        ssh,
+        None,
+        TIMEOUT,
+    )
+}
+
+/// Reads the uptime over SSH, connecting to `endpoint` if given.
+pub fn remote_with(
+    config: &SshConfig,
+    alias: &str,
+    ssh: &Ssh,
+    endpoint: Option<SocketAddr>,
+    timeout: Duration,
+) -> Result<Duration, UptimeError> {
+    parse(&ssh::capture(
+        config, alias, ssh, ssh.uptime, endpoint, timeout,
+    )?)
+}
+
+pub fn local(command: Remote) -> Result<Duration, UptimeError> {
     local_within(command, TIMEOUT)
 }
 
-fn local_within(command: Remote, timeout: Duration) -> Result<Duration, String> {
+pub fn local_within(command: Remote, timeout: Duration) -> Result<Duration, UptimeError> {
     let mut command = ssh::local(command);
     let out = ssh::output_within(&mut command, timeout)
         .map_err(|e| {
-            format!(
+            UptimeError::Failed(format!(
                 "couldn't run {}: {e}",
                 command.get_program().to_string_lossy()
-            )
+            ))
         })?
-        .ok_or("timed out")?;
+        .ok_or(UptimeError::TimedOut)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(last_line(&stderr)
-            .unwrap_or("the command failed")
-            .to_string());
+        return Err(UptimeError::Failed(
+            last_line(&stderr)
+                .unwrap_or("the command failed")
+                .to_string(),
+        ));
     }
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Whole seconds on the last line, after any login banner.
-fn parse(stdout: &str) -> Result<Duration, String> {
+fn parse(stdout: &str) -> Result<Duration, UptimeError> {
     last_line(stdout)
         .and_then(|line| line.parse().ok())
         .map(Duration::from_secs)
-        .ok_or_else(|| "unexpected output".into())
+        .ok_or(UptimeError::UnexpectedOutput)
 }
 
 fn last_line(text: &str) -> Option<&str> {
@@ -88,7 +143,7 @@ mod tests {
             Ok(Duration::from_secs(272_574))
         );
         for bad in ["", "269015.84 7403240.31", "up 3 days"] {
-            assert_eq!(parse(bad), Err("unexpected output".into()), "{bad:?}");
+            assert_eq!(parse(bad), Err(UptimeError::UnexpectedOutput), "{bad:?}");
         }
     }
 
