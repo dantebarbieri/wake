@@ -116,15 +116,15 @@ that has suspended shows `up … since boot · last resume unknown`.
 The read is best effort and never changes the exit code. It never prompts for
 a password or passphrase and gives up after 3 seconds; on failure the line
 says why, for example `no uptime: timed out`. When machines refuse this
-machine's SSH key, `wake status` marks their lines `no uptime` and explains
-once below them, saying whether the machine has no key in `~/.ssh` at all:
+machine's SSH key, `wake status` marks their lines `no uptime` and adds one
+brief line below them, saying whether the machine has no key in `~/.ssh` at all:
 
 ```console
 $ wake status
 ● totoro   up · RDP on 192.168.50.180:3389 · no uptime
 ● no-face  up · SSH on 192.168.50.80:22 · no uptime
 ○ jiji     down · no SSH on 192.168.50.9:22
-▲ no uptime: this machine has no SSH key · create one with ssh-keygen, then authorize it for Dante@totoro.home.arpa, dantebarbieri@no-face.home.arpa
+▲ no uptime · this machine has no SSH key
 ```
 
 `-q` skips the read.

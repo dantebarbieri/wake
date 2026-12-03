@@ -677,33 +677,19 @@ fn status_glyph(s: &Status) -> StyledObject<Emoji<'static, 'static>> {
     }
 }
 
-/// One footer line for every machine that refused this machine's SSH keys,
+/// One brief footer line when any machine refused this machine's SSH keys,
 /// instead of the same reason on each line.
 fn unauthorized_hint(statuses: &[Status], has_key: bool) -> Option<String> {
-    let refused: Vec<String> = statuses
+    let refused = statuses
         .iter()
-        .filter_map(|s| match &s.uptime {
-            Some(Err(UptimeError::Unauthorized { user, host })) => Some(format!("{user}@{host}")),
-            _ => None,
-        })
-        .collect();
-    if refused.is_empty() {
-        return None;
-    }
-    let to = refused.join(", ");
-    Some(if has_key {
-        format!(
-            "no uptime: this machine's SSH key isn't authorized {}",
-            style(format!("· add it for {to}")).dim()
-        )
-    } else {
-        format!(
-            "no uptime: this machine has no SSH key {}",
-            style(format!(
-                "· create one with ssh-keygen, then authorize it for {to}"
-            ))
-            .dim()
-        )
+        .any(|s| matches!(s.uptime, Some(Err(UptimeError::Unauthorized { .. }))));
+    refused.then(|| {
+        let why = if has_key {
+            "SSH key not authorized"
+        } else {
+            "this machine has no SSH key"
+        };
+        format!("no uptime {}", style(format!("· {why}")).dim())
     })
 }
 
@@ -806,12 +792,12 @@ mod tests {
         assert!(status_message(&rows[1]).ends_with("· no uptime: timed out"));
         assert_eq!(
             unauthorized_hint(&rows, false).unwrap(),
-            "no uptime: this machine has no SSH key · create one with ssh-keygen, then \
-             authorize it for danteb@calcifer.home.arpa, dantebarbieri@no-face.home.arpa"
+            "no uptime · this machine has no SSH key"
         );
-        assert!(unauthorized_hint(&rows, true)
-            .unwrap()
-            .starts_with("no uptime: this machine's SSH key isn't authorized · add it for "));
+        assert_eq!(
+            unauthorized_hint(&rows, true).unwrap(),
+            "no uptime · SSH key not authorized"
+        );
         assert_eq!(unauthorized_hint(&rows[1..2], true), None);
     }
 
