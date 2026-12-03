@@ -740,6 +740,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    #[cfg(unix)]
     use wake::ssh;
 
     fn names(args: &[&str], local: &[[u8; 6]]) -> (Vec<String>, Vec<String>) {
